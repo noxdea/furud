@@ -22,3 +22,10 @@ Local edits avoid unrelated formulas and cycle reporting follows the same graph
 used for dependency tracing. Dynamic references cannot always be known before
 evaluation, so volatile reference functions are refreshed on recalculation;
 literal `INDIRECT` and `OFFSET` references are also tracked directly.
+
+A dynamic reference can close a loop that the graph does not show. Evaluation
+then stops at the first read that leads back, and every cell on the way is
+`#CYCLE!`. Written loops are marked before anything is evaluated, and ranges are
+read in sheet order. The result therefore depends only on the inputs, not on the
+order of the edits, so incremental and full recalculation agree. Cells that spill
+over their own inputs, and `iterative: true`, still depend on the previous state.

@@ -8,6 +8,19 @@ module Furud
     # Spill results can feed back into earlier formulas; past this many passes they are circular.
     MAX_PASSES = 100
 
+    # Unwinds to the first visit of the cell read again. Every cell on the way is in
+    # the loop, even if a function such as COUNTIF or IFERROR would hide the error.
+    # None of them reads any further, so the loop is the same whichever cell came first.
+    class CircularRead < StandardError
+      attr_reader :reference
+
+      def initialize(reference)
+        @reference = reference
+        super()
+      end
+    end
+    private_constant :CircularRead
+
     attr_reader :source, :locale
 
     def initialize(source = nil, functions: Functions.standard, locale: :en,
@@ -27,7 +40,6 @@ module Furud
       @dynamic_formulas = Set.new
       @volatile_formulas = Set.new
       @evaluating = Set.new
-      @circular = Set.new
       @values = {}
       @previous_values = {}
       @dirty = Set.new
@@ -240,8 +252,9 @@ module Furud
       @extents.clear
     end
 
+    # Dynamic references record no edges, so any of them may read a volatile cell.
     def volatile_references
-      @volatile_formulas
+      @volatile_formulas.empty? ? @volatile_formulas : @volatile_formulas | @dynamic_formulas
     end
 
     def recalculate_pass(pending)
@@ -254,6 +267,8 @@ module Furud
       pending.each { |reference| clear_spill(reference) }
       @pending = formulas
 
+      # Loops come first, so that a dynamic reference into one finds the error.
+      components = components.partition(&:last).flatten(1) unless @iterative
       components.each do |cells, circular|
         unless circular
           evaluate_cell(cells.first) if @pending.include?(cells.first)
@@ -355,18 +370,12 @@ module Furud
       @pending.delete(reference)
       clear_spill(reference)
       @evaluating.add(reference)
-      result = evaluate(@formulas.fetch(reference), reference)
-      result = ErrorValue.new(code: :cycle) if @circular.delete?(reference)
-      store_result(reference, result)
+      store_result(reference, evaluate(@formulas.fetch(reference), reference))
+    rescue CircularRead => error
+      store_value(reference, ErrorValue.new(code: :cycle))
+      raise unless error.reference == reference
     ensure
       @evaluating.delete(reference)
-    end
-
-    # Every cell from the first visit to this one is in the loop, even if a
-    # function such as COUNTIF or IFERROR would hide the error it reads.
-    def circular_read(reference)
-      @circular.merge(@evaluating.drop_while { |cell| cell != reference })
-      ErrorValue.new(code: :cycle)
     end
 
     def evaluate(node, origin)
@@ -552,11 +561,9 @@ module Furud
     end
 
     def read_area(area)
-      if @pending.any?
-        waiting = []
-        @formula_cells.each_in(area) { |reference| waiting << reference if @pending.include?(reference) }
-        waiting.each { |reference| evaluate_cell(reference) if @pending.include?(reference) }
-      end
+      waiting = @evaluating.select { |reference| area.include?(reference) }
+      @formula_cells.each_in(area) { |reference| waiting << reference if @pending.include?(reference) } if @pending.any?
+      sort_references(waiting).each { |reference| read_cell(reference) }
       area = clip(area) if cell_count(area) > Functions::MAX_CELLS
       return ErrorValue.new(code: :num) if cell_count(area) > Functions::MAX_CELLS
 
@@ -565,9 +572,7 @@ module Furud
       rows = Array.new(area.bottom - top + 1) { Array.new(area.right - left + 1) }
       each_source_cell(area) { |reference, value| rows[reference.row - top][reference.column - left] = value }
       @cells.each_in(area) do |reference|
-        value = @spill_values.fetch(reference) { @values[reference] }
-        value = circular_read(reference) if @evaluating.include?(reference)
-        rows[reference.row - top][reference.column - left] = value
+        rows[reference.row - top][reference.column - left] = @spill_values.fetch(reference) { @values[reference] }
       end
       ArrayValue.new(rows: rows)
     end
@@ -628,7 +633,7 @@ module Furud
 
     def read_cell(reference)
       reference = plain(reference)
-      return circular_read(reference) if @evaluating.include?(reference)
+      raise CircularRead, reference if @evaluating.include?(reference)
 
       evaluate_cell(reference) if @pending.include?(reference)
       return @spill_values[reference] if @spill_values.key?(reference)

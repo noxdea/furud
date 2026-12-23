@@ -241,6 +241,30 @@ RSpec.describe "spreadsheet compatibility" do
       expect(engine.value(address("A1"))).to eq(Furud::ErrorValue.new(code: :cycle))
     end
 
+    it "finds the same dynamic loop whatever order the cells were set in" do
+      cells = { "E3" => "=COUNT(INDIRECT(\"A4:A4\"&\"\"))", "A4" => "=SUM(A1:E1)", "B1" => "=IFERROR(INDIRECT(\"B\"&1),-1)+E3",
+                "E1" => "=IFERROR(MAX(B1:A1),-1)" }
+      results = cells.to_a.permutation.map do |order|
+        engine = engine_with(order.to_h)
+        cells.keys.map { |name| engine.value(address(name)).to_s }
+      end
+      expect(results.uniq).to eq([["0", "#CYCLE!", "#CYCLE!", "-1"]])
+    end
+
+    it "reads the error of a loop that a dynamic reference reaches first" do
+      engine = engine_with("A1" => "=IFERROR(INDIRECT(\"B\"&1),\"loop\")", "B1" => "=IF(TRUE,1,B1)")
+      expect(engine.value(address("A1"))).to eq("loop")
+    end
+
+    it "refreshes dynamic references that read a volatile cell" do
+      ticks = 0
+      functions = Furud::Functions.standard
+      functions.register("TICK", arity: 0, volatile: true) { ticks += 1 }
+      engine = engine_with({ "A1" => "=TICK()", "B1" => "=INDIRECT(\"A\"&1)" }, functions: functions)
+      2.times { engine.recalculate }
+      expect(engine.value(address("B1"))).to eq(engine.value(address("A1")))
+    end
+
     it "feeds evaluated precedents into an iterative cycle and recovers from divergence" do
       engine = engine_with({ "A1" => "=B1/2+C1", "B1" => "=A1", "C1" => "=D1*2", "D1" => 1 }, iterative: true)
       expect(engine.value(address("A1"))).to be_within(0.01).of(4)

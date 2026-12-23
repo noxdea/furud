@@ -22,6 +22,8 @@ Fixed:
 - References with `$` markers now read their cell and recalculate when it changes.
 - Ranges over a Hash source, as in the README quick start, no longer read as empty.
 - Formulas that read spilled cells, a blocked spill whose cells become free, and dynamic `INDIRECT` or `OFFSET` targets are recalculated.
+- `INDIRECT` formulas that read a volatile cell such as `TODAY()` are refreshed with it.
+- A loop through `INDIRECT` or `OFFSET` gives the same result in incremental and full recalculation, whatever order the cells were set in.
 - Dependency chains of any length are evaluated; a chain of thousands of formulas used to raise `SystemStackError`.
 - Inserting or deleting rows and columns moves defined names, and a range whose first rows are deleted no longer loses rows below the deletion.
 - Translating `Source!A1:B2` keeps both ends on `Source`.
