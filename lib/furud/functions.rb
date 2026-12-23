@@ -536,6 +536,11 @@ module Furud
       register(registry, "ISREF", 1) { |x| x.is_a?(Reference) || x.is_a?(Area) }
       register(registry, "INDIRECT", 1..2) { |_ref, _a1 = true| ErrorValue.new(code: :ref) }
       register(registry, "OFFSET", 3..5, volatile: true) { |_ref, _rows, _columns, _height = 1, _width = 1| ErrorValue.new(code: :ref) }
+      # These evaluate their arguments themselves, so only the engine can run them.
+      { "LET" => 3..253, "LAMBDA" => 1..254, "MAP" => 2..255, "REDUCE" => 3, "SCAN" => 3,
+        "BYROW" => 2, "BYCOL" => 2, "MAKEARRAY" => 3 }.each do |name, arity|
+        register(registry, name, arity) { |*| ErrorValue.new(code: :value) }
+      end
       register(registry, "FILTER", 2..3) do |array, include, *fallback|
         rows = matrix(array)
         mask = matrix(include)
@@ -775,7 +780,7 @@ module Furud
       when true then "TRUE"
       when false then "FALSE"
       when Numeric then Format.general_number(value)
-      when ArrayValue then raise TypeError, "array is not text"
+      when ArrayValue, Lambda then raise TypeError, "array or function is not text"
       else value.to_s
       end
     end

@@ -124,6 +124,9 @@ module Furud
         "{" + node.children.map { |row| row.children.map { |child| render_node(child, origin) }.join(",") }.join(";") + "}"
       when :call
         "#{node.value}(#{node.children.map { |child| render_node(child, origin) }.join(",")})"
+      when :invoke
+        callee, *arguments = node.children
+        "#{render_node(callee, origin)}(#{arguments.map { |child| render_node(child, origin) }.join(",")})"
       when :unary
         op = node.value
         child = render_node(node.children.first, origin, 60)
@@ -165,6 +168,20 @@ module Furud
     def visit(node, &block)
       yield node
       node.children.each { |child| visit(child, &block) }
+    end
+
+    # The names a formula takes from outside, without those LET and LAMBDA define.
+    def free_names(node, bound = [])
+      return bound.include?(node.value.downcase) ? [] : [node.value] if node.type == :name
+      return node.children.flat_map { |child| free_names(child, bound) } unless node.type == :call && %w[LET LAMBDA].include?(node.value)
+
+      names = []
+      *definitions, body = node.children
+      definitions.each_slice(node.value == "LET" ? 2 : 1) do |name, value|
+        names.concat(free_names(value, bound)) if value
+        bound += [name.value.downcase] if name.type == :name
+      end
+      body ? names + free_names(body, bound) : names
     end
 
     def transform(node, &block)
@@ -530,22 +547,26 @@ module Furud
       end
 
       def identifier(token)
-        if current.type == :lparen
-          advance
-          args = []
-          unless current.type == :rparen
-            loop do
-              args << (%i[separator rparen].include?(current.type) ? Node.new(type: :literal) : comparison)
-              break unless current.type == :separator
+        return Node.new(type: :name, value: token.value) unless current.type == :lparen
 
-              advance
-            end
+        node = Node.new(type: :call, value: token.value.sub(/\A_xlfn\.(?:_xlws\.)?/i, "").upcase, children: arguments)
+        node = Node.new(type: :invoke, children: [node, *arguments]) while current.type == :lparen
+        node
+      end
+
+      def arguments
+        expect(:lparen)
+        args = []
+        unless current.type == :rparen
+          loop do
+            args << (%i[separator rparen].include?(current.type) ? Node.new(type: :literal) : comparison)
+            break unless current.type == :separator
+
+            advance
           end
-          expect(:rparen)
-          Node.new(type: :call, value: token.value.sub(/\A_xlfn\.(?:_xlws\.)?/i, "").upcase, children: args)
-        else
-          Node.new(type: :name, value: token.value)
         end
+        expect(:rparen)
+        args
       end
 
       def array_literal

@@ -12,6 +12,7 @@ Results that change:
 Added:
 
 - Whole-column and whole-row references such as `A:C`, `$1:3`, and `Sheet!A:A`.
+- `LET` and `LAMBDA`, with `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, and `MAKEARRAY`. A function can be called where it is written, as in `=LAMBDA(x,x*2)(3)`, or through its `LET` name.
 - 33 functions: `SUMPRODUCT`, `MAXIFS`, `MINIFS`, `RANK`, `RANK.EQ`, `RANK.AVG`, `PERCENTILE`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `QUARTILE`, `QUARTILE.INC`, `QUARTILE.EXC`, `GEOMEAN`, `CORREL`, `SLOPE`, `INTERCEPT`, `STDEV`, `STDEVP`, `VAR`, `VARP`, `MODE`, `TEXTBEFORE`, `TEXTAFTER`, `T`, `DATEDIF`, `XMATCH`, `SORTBY`, `TAKE`, `DROP`, `VSTACK`, `HSTACK`, `IPMT`, and `PPMT`.
 - Approximate, wildcard, and last-to-first matching in `XLOOKUP`.
 - Single-value functions applied to each element of an array, as in `SUMPRODUCT(--ISNUMBER(SEARCH("a",A1:A9)))`.

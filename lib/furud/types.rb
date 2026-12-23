@@ -43,6 +43,10 @@ module Furud
     end
   end
 
+  # What LAMBDA evaluates to. It only lives inside a calculation and never reaches a cell.
+  Lambda = Data.define(:names, :body, :locals)
+  private_constant :Lambda
+
   Adjustment = Data.define(:type, :sheet, :at, :count) do
     def initialize(type:, sheet: nil, at:, count: 1)
       type = type.to_sym

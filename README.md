@@ -60,7 +60,7 @@ The parser supports A1 and R1C1 cell references, absolute and relative markers, 
 
 ## Calculation and functions
 
-The default registry contains 225 functions across arithmetic, statistics, logic, text, dates, lookup/information, and basic finance. It is extensible:
+The default registry contains 233 functions across arithmetic, statistics, logic, text, dates, lookup/information, and basic finance. It is extensible:
 
 ```ruby
 functions = Furud::Functions.standard
@@ -75,6 +75,15 @@ Formula errors are values: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#N/A`, `#NU
 Array constants and dynamic-array functions such as `SEQUENCE`, `TRANSPOSE`, and `UNIQUE` return a top-left value and spill into adjacent empty cells. Furud never overwrites non-empty cells; a blocked spill returns `#SPILL!`.
 
 Array support is a subset: rectangular constants, operators and single-value functions applied to each element, and the array functions `SEQUENCE`, `SORT`, `SORTBY`, `TRANSPOSE`, `UNIQUE`, `FILTER`, `TAKE`, `DROP`, `HSTACK`, and `VSTACK` are supported. One array holds at most 1,000,000 cells; larger results are `#NUM!`. A whole column or row is read up to the last populated cell of its sheet, which needs a source that is a Hash or implements `each_in`; without either it is `#NUM!`. `FILTER` accepts row or column masks and an optional empty-result fallback. `UNIQUE` compares rows by default or columns with `by_col`, and `exactly_once` keeps only rows or columns that occur once; its mode arguments accept logical values or `0`/`1`, and an empty result is `#CALC!`. Full spreadsheet dynamic-array semantics are not.
+
+`LET` names a value inside one formula, and `LAMBDA` makes a function that can be called in place, through a `LET` name, or by `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, and `MAKEARRAY`:
+
+```ruby
+engine.set(total, "=LET(net,A1:A2,rate,0.1,SUM(MAP(net,LAMBDA(n,ROUND(n*(1+rate),0)))))")
+engine.value(total) # => 46
+```
+
+A function that calls itself is `#NUM!`, and so is a formula whose functions go through more than 10,000,000 calls and array cells. Optional parameters (`[name]`) and functions stored as defined names are not supported.
 
 ## Number formats
 

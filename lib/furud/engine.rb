@@ -7,6 +7,8 @@ module Furud
     REFERENCE_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF ISFORMULA FORMULATEXT CELL OFFSET].freeze
     # Spill results can feed back into earlier formulas; past this many passes they are circular.
     MAX_PASSES = 100
+    # Function calls plus array cells that the LAMBDA functions of one formula may go through.
+    MAX_LAMBDA_WORK = 10_000_000
 
     # Unwinds to the first visit of the cell read again. Every cell on the way is in
     # the loop, even if a function such as COUNTIF or IFERROR would hide the error.
@@ -19,7 +21,12 @@ module Furud
         super()
       end
     end
-    private_constant :CircularRead
+    # The value of a LET name or a LAMBDA parameter, and the cells it stands for if it is a reference.
+    Local = Data.define(:value, :reference) do
+      def initialize(value:, reference: nil) = super
+    end
+    Scope = Struct.new(:locals, :running, :work)
+    private_constant :CircularRead, :Local, :Scope
 
     attr_reader :source, :locale
 
@@ -58,6 +65,7 @@ module Furud
       @pending = Set.new
       @stale = Set.new
       @unsettled = Set.new
+      @scope = nil
       @range_cache = {}
       @extents = {}
     end
@@ -385,7 +393,7 @@ module Furud
       @pending.delete(reference)
       clear_spill(reference)
       @evaluating.add(reference)
-      store_result(reference, evaluate(@formulas.fetch(reference), reference))
+      store_result(reference, evaluate_formula(reference))
     rescue CircularRead => error
       store_value(reference, ErrorValue.new(code: :cycle))
       raise unless error.reference == reference
@@ -393,32 +401,46 @@ module Furud
       @evaluating.delete(reference)
     end
 
-    def evaluate(node, origin)
-      case node.type
-      when :literal then node.value
-      when :error then node.value
-      when :reference, :qualified_reference then read_cell(node.value)
-      when :range then read_range(node, origin)
-      when :name then read_name(node.value, origin)
-      when :array
-        ArrayValue.new(rows: node.children.map { |row| row.children.map { |child| evaluate(child, origin) } })
-      when :unary
-        value = evaluate(node.children.first, origin)
-        value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary(node.value, cell) } : unary(node.value, value)
-      when :postfix
-        value = evaluate(node.children.first, origin)
-        value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary("%", cell) } : unary("%", value)
-      when :binary
-        left = evaluate(node.children[0], origin)
-        return left if left.is_a?(ErrorValue)
-        right = evaluate(node.children[1], origin)
-        return right if right.is_a?(ErrorValue)
-        return evaluate_binary(node.value, left, right) unless left.is_a?(ArrayValue) || right.is_a?(ArrayValue)
+    # One formula can be evaluated while another is, so each has names of its own.
+    def evaluate_formula(reference)
+      outer = @scope
+      @scope = nil
+      evaluate(@formulas.fetch(reference), reference)
+    ensure
+      @scope = outer
+    end
 
-        Functions.broadcast([left, right]) { |a, b| evaluate_binary(node.value, a, b) }
-      when :call then evaluate_call(node, origin)
-      else ErrorValue.new(code: :value)
-      end
+    def evaluate(node, origin)
+      result = case node.type
+               when :literal then node.value
+               when :error then node.value
+               when :reference, :qualified_reference then read_cell(node.value)
+               when :range then read_range(node, origin)
+               when :name then read_name(node.value, origin)
+               when :array
+                 ArrayValue.new(rows: node.children.map { |row| row.children.map { |child| evaluate(child, origin) } })
+               when :unary
+                 value = evaluate(node.children.first, origin)
+                 value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary(node.value, cell) } : unary(node.value, value)
+               when :postfix
+                 value = evaluate(node.children.first, origin)
+                 value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary("%", cell) } : unary("%", value)
+               when :binary
+                 left = evaluate(node.children[0], origin)
+                 return left if left.is_a?(ErrorValue)
+                 right = evaluate(node.children[1], origin)
+                 return right if right.is_a?(ErrorValue)
+                 return evaluate_binary(node.value, left, right) unless left.is_a?(ArrayValue) || right.is_a?(ArrayValue)
+
+                 Functions.broadcast([left, right]) { |a, b| evaluate_binary(node.value, a, b) }
+               when :call then evaluate_call(node, origin)
+               when :invoke
+                 function = evaluate(node.children.first, origin)
+                 function.is_a?(ErrorValue) ? function : invoke(function, node.children.drop(1).map { |child| local(child, origin) }, origin)
+               else ErrorValue.new(code: :value)
+               end
+      count_work(result.height * result.width) if result.is_a?(ArrayValue) && @scope&.running&.any?
+      result
     rescue ZeroDivisionError
       ErrorValue.new(code: :div0)
     rescue Math::DomainError, RangeError
@@ -429,6 +451,9 @@ module Furud
 
     def evaluate_call(node, origin)
       name = node.value
+      function = local_named(name)&.value
+      return invoke(function, node.children.map { |child| local(child, origin) }, origin) if function.is_a?(Lambda)
+
       entry = @functions[name]
       return ErrorValue.new(code: :name) unless entry
       return ErrorValue.new(code: :value) unless entry.accepts?(node.children.length)
@@ -477,6 +502,13 @@ module Furud
         return evaluate_indirect(evaluate(children[0], origin), origin)
       when "OFFSET"
         return evaluate_offset(node, origin)
+      when "LET"
+        return evaluate_let(children, origin)
+      when "LAMBDA"
+        *names, body = children
+        return Lambda.new(names: local_names(names), body: body, locals: @scope ? @scope.locals : {})
+      when "MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY"
+        return apply_lambda(name, children, origin)
       end
 
       args = children.map { |child| function_argument(child, name, origin) }
@@ -495,13 +527,110 @@ module Furud
       entry.call(*args)
     end
 
+    def evaluate_let(children, origin)
+      *definitions, body = children
+      names = local_names(definitions.each_slice(2).map(&:first))
+      raise ArgumentError, "a LET name has no value" if definitions.length.odd?
+
+      locals = @scope ? @scope.locals : {}
+      names.zip(definitions.each_slice(2).map(&:last)) do |name, node|
+        locals = locals.merge(name => with_locals(locals) { local(node, origin) })
+      end
+      with_locals(locals) { evaluate(body, origin) }
+    end
+
+    def apply_lambda(name, children, origin)
+      *values, function = children.map { |child| evaluate(child, origin) }
+      error = [*values, function].find { |value| value.is_a?(ErrorValue) }
+      return error if error
+
+      call = ->(*cells) { invoke(function, cells.map { |cell| Local.new(value: cell) }, origin) }
+      single = ->(*cells) { single_value(call.call(*cells)) }
+      case name
+      when "MAP"
+        shapes = values.map { |value| Functions.row_matrix(value) }.map { |rows| [rows.length, rows.first.length] }
+        raise ArgumentError, "array shapes differ" unless shapes.uniq.one?
+
+        Functions.broadcast(values, &single)
+      when "BYROW"
+        ArrayValue.new(rows: Functions.matrix(values.first).map { |row| [single.call(ArrayValue.new(rows: [row]))] })
+      when "BYCOL"
+        ArrayValue.new(rows: [Functions.matrix(values.first).transpose.map { |column| single.call(ArrayValue.new(rows: column.zip)) }])
+      when "MAKEARRAY"
+        height, width = values.map { |value| Functions.integer!(value) }
+        raise RangeError, "invalid array size" unless height.positive? && width.positive? && height * width <= Functions::MAX_CELLS
+
+        ArrayValue.new(rows: Array.new(height) { |row| Array.new(width) { |column| single.call(row + 1, column + 1) } })
+      else
+        initial, array = values
+        rows = Functions.matrix(array)
+        cells = rows.flatten(1)
+        # Without an initial value the first cell takes its place.
+        omitted = children.first.type == :literal && children.first.value.nil?
+        accumulator = omitted ? cells.shift : initial
+        return cells.reduce(accumulator, &call) if name == "REDUCE"
+
+        steps = omitted ? [accumulator] : []
+        cells.each { |cell| steps << accumulator = single.call(accumulator, cell) }
+        ArrayValue.new(rows: steps.each_slice(rows.first.length).to_a)
+      end
+    end
+
+    def single_value(value)
+      return value unless value.is_a?(ArrayValue) || value.is_a?(Lambda)
+
+      value.is_a?(ArrayValue) && value.height == 1 && value.width == 1 ? value[0, 0] : ErrorValue.new(code: :calc)
+    end
+
+    # A function never runs inside itself, so calls end and nest no deeper than the formula is written.
+    def invoke(function, arguments, origin)
+      raise TypeError, "not a function" unless function.is_a?(Lambda)
+      raise ArgumentError, "wrong number of arguments" unless arguments.length == function.names.length
+
+      with_locals(function.locals.merge(function.names.zip(arguments).to_h)) do
+        running = @scope.running
+        raise RangeError, "LAMBDA calls itself" if running.any? { |body| body.equal?(function.body) }
+
+        count_work(1)
+        running.push(function.body)
+        begin
+          evaluate(function.body, origin)
+        ensure
+          running.pop
+        end
+      end
+    end
+
+    def count_work(amount)
+      @scope.work += amount
+      raise RangeError, "LAMBDA does too much work" if @scope.work > MAX_LAMBDA_WORK
+    end
+
+    def with_locals(locals)
+      scope = @scope ||= Scope.new({}, [], 0)
+      outer = scope.locals
+      scope.locals = locals
+      yield
+    ensure
+      scope.locals = outer
+    end
+
+    def local(node, origin) = Local.new(value: evaluate(node, origin), reference: reference_argument(node, origin))
+    def local_named(name) = @scope && @scope.locals[normalize_name(name)]
+
+    def local_names(nodes)
+      raise ArgumentError, "expected a name" unless nodes.all? { |node| node.type == :name }
+
+      nodes.map { |node| normalize_name(node.value) }
+    end
+
     def evaluate_indirect(text, origin)
       return text if text.is_a?(ErrorValue)
 
       ast = Formula.parse("=#{Functions.text(text)}", origin: origin)
       return ErrorValue.new(code: :ref) unless %i[reference qualified_reference range name].include?(ast.type)
 
-      evaluate(ast, origin)
+      with_locals({}) { evaluate(ast, origin) }
     rescue ParseError
       ErrorValue.new(code: :ref)
     end
@@ -522,6 +651,9 @@ module Furud
       when :reference, :qualified_reference then plain(node.value)
       when :range then range_area(node, origin)
       when :name
+        local = local_named(node.value)
+        return local.reference if local
+
         named = @names[normalize_name(node.value)]
         named.respond_to?(:sheet) && named.sheet.nil? ? named.with(sheet: origin.sheet) : named
       end
@@ -637,6 +769,9 @@ module Furud
     end
 
     def read_name(name, origin)
+      local = local_named(name)
+      return local.value if local
+
       value = reference_argument(Node.new(type: :name, value: name), origin)
       case value
       when nil then ErrorValue.new(code: :name)
@@ -706,6 +841,7 @@ module Furud
 
     def store_result(reference, result)
       unless result.is_a?(ArrayValue)
+        result = single_value(result)
         store_value(reference, result)
         return result
       end
@@ -723,10 +859,10 @@ module Furud
             @blocked_spills[reference] = area
             return store_value(reference, ErrorValue.new(code: :spill))
           end
-          spill[target] = value
+          spill[target] = single_value(value)
         end
       end
-      store_value(reference, result[0, 0])
+      store_value(reference, single_value(result[0, 0]))
       return @values[reference] if spill.empty?
 
       clear_range_cache
@@ -782,7 +918,7 @@ module Furud
         cycle.each do |reference|
           clear_range_cache
           clear_spill(reference)
-          store_result(reference, evaluate(@formulas.fetch(reference), reference))
+          store_result(reference, evaluate_formula(reference))
         end
         converged = cycle.all? do |reference|
           old = previous[reference]; current = @values[reference]
@@ -937,10 +1073,8 @@ module Furud
 
     def name_precedents(ast, origin)
       references = []
-      Formula.visit(ast) do |node|
-        next unless node.type == :name
-
-        area = @names[normalize_name(node.value)]
+      Formula.free_names(ast).each do |name|
+        area = @names[normalize_name(name)]
         case area
         when Reference
           references << (area.sheet.nil? ? area.with(sheet: origin.sheet) : area)

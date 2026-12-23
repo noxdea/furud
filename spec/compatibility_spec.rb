@@ -32,6 +32,51 @@ RSpec.describe "spreadsheet compatibility" do
     end
   end
 
+  describe "LET and LAMBDA" do
+    grid = { "A1" => 1, "B1" => 2, "C1" => 3, "A2" => 4, "B2" => 5, "C2" => 6 }
+    evaluates "names, functions, and the functions that take them", {
+      "=LET(x,5,SUM(x,1))" => [6], "=LET(x,2,y,x*3,x+y)" => [8], "=LET(x,1,LET(x,x+1,x*10)+x)" => [21], "=LET(x,1/0,7)" => [7], "=LET(x,1/0,x)" => ["#DIV/0!"],
+      "=_xlfn.LET(_xlpm.x,5,_xlpm.x*2)" => [10], "=LET(x,A1:C2,ROWS(x)&COLUMNS(x)&SUM(x))" => ["2321", grid], "=LET(x,B2,ROW(x))" => [2, grid],
+      "=LET(name,\"Fred\",sales,FILTER(B1:B3,A1:A3=name),SUM(sales))" => [40, { "A1" => "Fred", "A2" => "Amy", "A3" => "Fred", "B1" => 10, "B2" => 20, "B3" => 30 }],
+      "=LET(x,1)" => ["#VALUE!"], "=LET(x,1,y,2)" => ["#VALUE!"], "=LET(1,2,3)" => ["#VALUE!"], "=LET(x,1,y)" => ["#NAME?"], "=LET(x,5,INDIRECT(\"x\"))" => ["#NAME?"],
+      "=LAMBDA(x,y,x+y)(1,2)" => [3], "=LAMBDA(7)()" => [7], "=LET(add,LAMBDA(x,LAMBDA(y,x+y)),add(1)(2))" => [3],
+      "=LET(k,10,scale,LAMBDA(x,x*k),k,1,scale(2)+scale(3))" => [50], "=LET(sum,1,SUM(sum,2))" => [3],
+      "=LAMBDA(x,x)" => ["#CALC!"], "=LAMBDA(x,x)+1" => ["#VALUE!"], "=LAMBDA(x,x)&1" => ["#VALUE!"], "=LAMBDA(x,x)(1,2)" => ["#VALUE!"], "=SUM(1)(2)" => ["#VALUE!"],
+      "=SUM(MAP(A1:C2,LAMBDA(a,IF(a>4,a*a,a))))" => [71, grid], "=TEXTJOIN(\",\",FALSE,MAP(A1:C2,LAMBDA(a,IF(a>4,a*a,a))))" => ["1,2,3,4,25,36", grid],
+      "=SUM(MAP(A1:C1,A2:C2,LAMBDA(a,b,a*b)))" => [32, grid], "=MAP(A1:C1,A1:A2,LAMBDA(a,b,a*b))" => ["#VALUE!", grid], "=MAP(A1:B1,LAMBDA(a,A1:C2))" => ["#CALC!", grid],
+      "=REDUCE(,A1:C2,LAMBDA(a,b,a+b^2))" => [91, grid], "=REDUCE(0,A1:C2,LAMBDA(a,b,a+b^2))" => [91, grid], "=REDUCE(,{3,4},LAMBDA(a,b,a*10+b))" => [34],
+      "=ROWS(REDUCE(A1:C1,{1,2},LAMBDA(a,b,VSTACK(a,a))))" => [4, grid],
+      "=TEXTJOIN(\",\",FALSE,SCAN(1,A1:C2,LAMBDA(a,b,a*b)))" => ["1,2,6,24,120,720", grid], "=TEXTJOIN(\",\",FALSE,SCAN(\"\",{\"a\",\"b\",\"c\"},LAMBDA(a,b,a&b)))" => ["a,ab,abc"],
+      "=TEXTJOIN(\",\",FALSE,SCAN(,{1,2;3,4},LAMBDA(a,b,a+b)))" => ["1,3,6,10"],
+      "=TEXTJOIN(\",\",FALSE,BYROW(A1:C2,LAMBDA(r,MAX(r))))" => ["3,6", grid], "=ROWS(BYROW(A1:C2,LAMBDA(r,MAX(r))))" => [2, grid],
+      "=TEXTJOIN(\",\",FALSE,BYCOL(A1:C2,LAMBDA(c,SUM(c))))" => ["5,7,9", grid], "=COLUMNS(BYCOL(A1:C2,LAMBDA(c,SUM(c))))" => [3, grid],
+      "=TEXTJOIN(\",\",FALSE,MAKEARRAY(2,3,LAMBDA(r,c,r*c)))" => ["1,2,3,2,4,6"], "=MAKEARRAY(0,3,LAMBDA(r,c,r))" => ["#NUM!"]
+    }
+
+    it "stops a function that calls itself or works without limit" do
+      expect(evaluate("=LET(f,LAMBDA(f,f(f)),f(f))")).to eq("#NUM!")
+      expect(evaluate("=IFERROR(LAMBDA(f,f(f))(LAMBDA(f,f(f))),\"stopped\")")).to eq("stopped")
+      expect(evaluate("=SUM(MAKEARRAY(1000,1000,LAMBDA(r,c,SUM(SEQUENCE(1000)*SEQUENCE(1,1000)))))")).to eq("#NUM!")
+    end
+
+    it "recalculates through names and keeps defined names apart from local ones" do
+      engine = engine_with("A1" => 2, "B1" => "=LET(x,A1,f,LAMBDA(n,n*x),f(10))", "C1" => "=MAP(A1:A2,LAMBDA(x,x+1))")
+      engine.define_name("n", address("B1"))
+      expect(%w[B1 C1 C2].map { |name| engine.value(address(name)) }).to eq([20, 3, 1])
+      engine.set(address("A1"), 3)
+      expect(%w[B1 C1].map { |name| engine.value(address(name)) }).to eq([30, 4])
+      expect(engine.precedents(address("B1"))).to eq([address("A1")])
+      engine.insert_rows(nil, 1)
+      expect(engine.formula(address("B2"))).to eq("=LET(x,A2,f,LAMBDA(n,n*x),F(10))")
+      expect(engine.value(address("B2"))).to eq(30)
+    end
+
+    it "renders a function that is called where it is written" do
+      source = "=LAMBDA(x,LAMBDA(y,x+y))(1)(A1:B2)"
+      expect(Furud::Formula.render(Furud::Formula.parse(source))).to eq(source)
+    end
+  end
+
   describe "references" do
     it "reads and tracks cells through absolute references" do
       engine = engine_with("A1" => 1, "B1" => "=$A$1+1", "C1" => "=A$1+$A1", "D1" => "=$B$1*10")
