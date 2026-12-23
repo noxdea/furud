@@ -77,6 +77,58 @@ RSpec.describe "spreadsheet compatibility" do
     end
   end
 
+  describe "functions of real workbooks" do
+    list = ->(formula) { "=TEXTJOIN(\",\",FALSE,#{formula})" }
+    shape = ->(formula) { "=ROWS(#{formula})&\"x\"&COLUMNS(#{formula})" }
+    grid = { "A1" => 1, "B1" => 2, "C1" => 3, "A2" => 4, "B2" => 5, "C2" => 6 }
+
+    evaluates "splits text and reshapes arrays", {
+      list["TEXTSPLIT(\"To be or not\",\" \")"] => ["To,be,or,not"], list["IFNA(TEXTSPLIT(\"1,2;3\",\",\",\";\"),\"-\")"] => ["1,2,3,-"], shape["TEXTSPLIT(\"1,2;3\",\",\",\";\")"] => ["2x2"],
+      list["TEXTSPLIT(\"1,2;3\",\",\",\";\",FALSE,0,\"none\")"] => ["1,2,3,none"], shape["TEXTSPLIT(\"a;b\",,\";\")"] => ["2x1"], list["TEXTSPLIT(\"a.b,c\",{\".\",\",\"})"] => ["a,b,c"],
+      list["TEXTSPLIT(\"a,,b\",\",\")"] => ["a,,b"], list["TEXTSPLIT(\"a,,b\",\",\",,TRUE)"] => ["a,b"], list["TEXTSPLIT(\"1x2X3\",\"x\",,,1)"] => ["1,2,3"], "=TEXTSPLIT(\"a\",\"\")" => ["#VALUE!"],
+      list["CHOOSECOLS(A1:C2,1,-1,1)"] => ["1,3,1,4,6,4", grid], list["CHOOSECOLS(A1:C2,{3,1})"] => ["3,1,6,4", grid], "=CHOOSECOLS(A1:C2,4)" => ["#VALUE!", grid], "=CHOOSECOLS(A1:C2,0)" => ["#VALUE!", grid],
+      list["CHOOSEROWS(A1:C2,-1)"] => ["4,5,6", grid], shape["CHOOSEROWS(A1:C2,2,1,2)"] => ["3x3", grid],
+      list["TOCOL(A1:C2)"] => ["1,2,3,4,5,6", grid], list["TOCOL(A1:C2,0,TRUE)"] => ["1,4,2,5,3,6", grid], shape["TOROW(A1:C2)"] => ["1x6", grid], list["TOROW(A1:C3,1)"] => ["1,2,3,4,5,6", grid],
+      list["TOCOL({1,#N/A,3},3)"] => ["1,3"], "=TOCOL(A5:A6,1)" => ["#CALC!"],
+      list["IFNA(WRAPROWS({1,2,3,4,5},2),0)"] => ["1,2,3,4,5,0"], list["WRAPROWS({1,2,3},2,\"x\")"] => ["1,2,3,x"], list["WRAPCOLS({1,2,3},2,\"x\")"] => ["1,3,2,x"], "=WRAPROWS({1,2;3,4},2)" => ["#VALUE!"], "=WRAPROWS({1,2},0)" => ["#NUM!"],
+      list["EXPAND({1,2;3,4},3,3,\"-\")"] => ["1,2,-,3,4,-,-,-,-"], shape["EXPAND({1,2},,4)"] => ["1x4"], "=EXPAND({1,2;3,4},1,2)" => ["#VALUE!"], "=EXPAND(1,2000,2000)" => ["#NUM!"]
+    }
+
+    scores = { "A1" => 79, "A2" => 85, "A3" => 78, "A4" => 85, "A5" => 50, "A6" => 81, "A7" => 95, "A8" => 88, "A9" => 97 }
+    broken = { "A1" => "=1/0", "A2" => 72, "A3" => 30, "A4" => "=SQRT(-1)", "A5" => 31, "A6" => 96, "B1" => 9 }
+    evaluates "summarizes past errors and fits a line", {
+      "=AGGREGATE(4,6,A1:A6)" => [96, broken], "=AGGREGATE(9,6,A1:A6)" => [229, broken], "=AGGREGATE(14,6,A1:A6,3)" => [31, broken], "=AGGREGATE(15,6,A1:A6,1)" => [30, broken], "=AGGREGATE(12,6,A1:A6)" => [51.5, broken],
+      "=AGGREGATE(9,4,A1:A6)" => ["#DIV/0!", broken], "=AGGREGATE(15,6,A1:A6)" => ["#VALUE!", broken], "=AGGREGATE(15,6,ROW(1:3)/{0;1;1},1)" => [2], "=AGGREGATE(20,6,A1:A6)" => ["#VALUE!", broken], "=AGGREGATE(9,8,A1:A6)" => ["#VALUE!", broken],
+      "=AGGREGATE(14,6,A2:A6/(A2:A6<90),1)" => [72, broken], "=AGGREGATE(B1,6,A1:A6)" => [229, broken], "=SUBTOTAL(B1,A2:A3)" => [102, broken], "=SUBTOTAL(12,A2:A3)" => ["#VALUE!", broken],
+      list["FREQUENCY(A1:A9,{70,79,89})"] => ["1,2,4,2", scores], list["FREQUENCY(A1:A9,{89,70,70})"] => ["6,1,0,2", scores], shape["FREQUENCY(A1:A9,{70,79,89})"] => ["4x1", scores],
+      "=FORECAST(30,{6,7,9,15,21},{20,28,31,38,40})" => [10.607253], "=FORECAST.LINEAR(30,{6,7,9,15,21},{20,28,31,38,40})" => [10.607253], "=RSQ({2,3,9,1,8,7,5},{6,5,11,7,5,4,4})" => [0.0579502]
+    }
+
+    evaluates "counts working days with any weekend", {
+      "=NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,1,31))" => [22], "=NETWORKDAYS.INTL(DATE(2006,2,28),DATE(2006,1,31))" => [-21],
+      "=NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),7,{\"2006/1/2\",\"2006/1/16\"})" => [22], "=NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),\"0010001\",{\"2006/1/2\",\"2006/1/16\"})" => [20],
+      "=NETWORKDAYS.INTL(DATE(2006,1,1),DATE(2006,2,1),\"1111111\")" => [0], "=NETWORKDAYS.INTL(1,2,8)" => ["#NUM!"], "=NETWORKDAYS.INTL(1,2,\"00\")" => ["#VALUE!"],
+      "=WORKDAY.INTL(DATE(2012,1,1),30,0)" => ["#NUM!"], "=N(WORKDAY.INTL(DATE(2012,1,1),90,11))" => [41_013], "=TEXT(WORKDAY.INTL(DATE(2012,1,1),30,17),\"m/d/yyyy\")" => ["2/5/2012"],
+      "=WORKDAY.INTL(1,1,\"1111111\")" => ["#VALUE!"]
+    }
+
+    cash = { "A1" => -10_000, "A2" => 2_750, "A3" => 4_250, "A4" => 3_250, "A5" => 2_750, "B1" => Date.new(2008, 1, 1), "B2" => Date.new(2008, 3, 1),
+             "B3" => Date.new(2008, 10, 30), "B4" => Date.new(2009, 2, 15), "B5" => Date.new(2009, 4, 1) }
+    evaluates "values dated cash flows and loan payments", {
+      "=XNPV(0.09,A1:A5,B1:B5)" => [2_086.647602, cash], "=XIRR(A1:A5,B1:B5,0.1)" => [0.373362535, cash], "=XIRR(A1:A5,B1:B5)" => [0.373362535, cash], "=XIRR(A1:A5,B1:B5,-0.9)" => [0.373362535, cash],
+      "=XIRR(A2:A5,B2:B5)" => ["#NUM!", cash], "=XNPV(0.09,A1:A5,B1:B4)" => ["#NUM!", cash], "=XNPV(0.09,A1:A2,{39448,39447})" => ["#NUM!", cash], "=XNPV(-1,A1:A5,B1:B5)" => ["#NUM!", cash],
+      "=CUMIPMT(0.09/12,30*12,125000,13,24,0)" => [-11_135.23213], "=CUMIPMT(0.09/12,30*12,125000,1,1,0)" => [-937.5],
+      "=CUMPRINC(0.09/12,30*12,125000,13,24,0)" => [-934.1071234], "=CUMPRINC(0.09/12,30*12,125000,1,1,0)" => [-68.27827118], "=CUMIPMT(0.01,12,1000,0,3,0)" => ["#NUM!"], "=CUMIPMT(0.01,1E9,1000,1,9E8,0)" => ["#NUM!"]
+    }
+
+    evaluates "reads and writes localized number text", {
+      "=NUMBERVALUE(\"2.500,27\",\",\",\".\")" => [2_500.27], "=NUMBERVALUE(\"3.5%\")" => [0.035], "=NUMBERVALUE(\" 1 234 \")" => [1_234], "=NUMBERVALUE(\"\")" => [0], "=NUMBERVALUE(\"9%%\")" => [0.0009],
+      "=NUMBERVALUE(\"1.2,3\")" => ["#VALUE!"], "=NUMBERVALUE(\"x\")" => ["#VALUE!"],
+      "=FIXED(1234.567,1)" => ["1,234.6"], "=FIXED(1234.567,-1)" => ["1,230"], "=FIXED(-1234.567,-1,TRUE)" => ["-1230"], "=FIXED(44.332)" => ["44.33"],
+      "=DOLLAR(1234.567,2)" => ["$1,234.57"], "=DOLLAR(1234.567,-2)" => ["$1,200"], "=DOLLAR(-1234.567,-2)" => ["($1,200)"], "=DOLLAR(-0.123,4)" => ["($0.1230)"], "=DOLLAR(99.888)" => ["$99.89"]
+    }
+  end
+
   describe "references" do
     it "reads and tracks cells through absolute references" do
       engine = engine_with("A1" => 1, "B1" => "=$A$1+1", "C1" => "=A$1+$A1", "D1" => "=$B$1*10")

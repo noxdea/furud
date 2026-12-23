@@ -13,6 +13,7 @@ Added:
 
 - Whole-column and whole-row references such as `A:C`, `$1:3`, and `Sheet!A:A`.
 - `LET` and `LAMBDA`, with `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, and `MAKEARRAY`. A function can be called where it is written, as in `=LAMBDA(x,x*2)(3)`, or through its `LET` name.
+- 22 functions that workbooks use and that were `#NAME?`: `TEXTSPLIT`, `CHOOSECOLS`, `CHOOSEROWS`, `TOCOL`, `TOROW`, `WRAPCOLS`, `WRAPROWS`, `EXPAND`, `AGGREGATE`, `FREQUENCY`, `FORECAST`, `FORECAST.LINEAR`, `RSQ`, `NETWORKDAYS.INTL`, `WORKDAY.INTL`, `XNPV`, `XIRR`, `CUMIPMT`, `CUMPRINC`, `NUMBERVALUE`, `FIXED`, and `DOLLAR`.
 - 33 functions: `SUMPRODUCT`, `MAXIFS`, `MINIFS`, `RANK`, `RANK.EQ`, `RANK.AVG`, `PERCENTILE`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `QUARTILE`, `QUARTILE.INC`, `QUARTILE.EXC`, `GEOMEAN`, `CORREL`, `SLOPE`, `INTERCEPT`, `STDEV`, `STDEVP`, `VAR`, `VARP`, `MODE`, `TEXTBEFORE`, `TEXTAFTER`, `T`, `DATEDIF`, `XMATCH`, `SORTBY`, `TAKE`, `DROP`, `VSTACK`, `HSTACK`, `IPMT`, and `PPMT`.
 - Approximate, wildcard, and last-to-first matching in `XLOOKUP`.
 - Single-value functions applied to each element of an array, as in `SUMPRODUCT(--ISNUMBER(SEARCH("a",A1:A9)))`.
@@ -26,6 +27,7 @@ Fixed:
 - `INDIRECT` formulas that read a volatile cell such as `TODAY()` are refreshed with it.
 - A loop through `INDIRECT` or `OFFSET` gives the same result in incremental and full recalculation, whatever order the cells were set in.
 - A formula that reads the cells its own previous array filled no longer becomes `#CYCLE!`, and a loop through a spill is checked again after every edit instead of staying `#CYCLE!`.
+- `SUBTOTAL` accepts its function number from a cell.
 - Dependency chains of any length are evaluated; a chain of thousands of formulas used to raise `SystemStackError`.
 - Inserting or deleting rows and columns moves defined names, and a range whose first rows are deleted no longer loses rows below the deletion.
 - Translating `Source!A1:B2` keeps both ends on `Source`.

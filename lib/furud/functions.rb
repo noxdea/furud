@@ -10,7 +10,8 @@ module Furud
     MAX_TEXT = 32_767
     MAX_PERIODS = 100_000
 
-    SUBTOTALS = %w[_ AVERAGE COUNT COUNTA MAX MIN PRODUCT STDEV.S STDEV.P SUM VAR.S VAR.P].freeze
+    SUBTOTALS = %w[_ AVERAGE COUNT COUNTA MAX MIN PRODUCT STDEV.S STDEV.P SUM VAR.S VAR.P MEDIAN MODE.SNGL
+                   LARGE SMALL PERCENTILE.INC QUARTILE.INC PERCENTILE.EXC QUARTILE.EXC].freeze
 
     # Receive every error argument and decide themselves what to do with it.
     ERROR_HANDLERS = %w[IF IFERROR IFNA FILTER ISBLANK ISERR ISERROR ISNA ISNUMBER ISTEXT ISNONTEXT ISLOGICAL
@@ -18,16 +19,17 @@ module Furud
     # Propagate an error passed directly, but look past errors inside an array.
     ARRAY_ERROR_HANDLERS = %w[COUNTIF COUNTIFS SUMIF SUMIFS AVERAGEIF AVERAGEIFS MAXIFS MINIFS COUNTBLANK
                               ROWS COLUMNS INDEX MATCH XMATCH VLOOKUP HLOOKUP LOOKUP TRANSPOSE
-                              TAKE DROP HSTACK VSTACK].freeze
+                              TAKE DROP HSTACK VSTACK CHOOSECOLS CHOOSEROWS TOCOL TOROW WRAPCOLS WRAPROWS EXPAND
+                              AGGREGATE].freeze
     # Skip text and logicals in a referenced cell, as they do inside a range.
-    AGGREGATES = %w[AND AVERAGE AVERAGEA COUNT GEOMEAN MAX MAXA MEDIAN MIN MINA MODE MODE.SNGL OR PRODUCT STDEV STDEV.P
+    AGGREGATES = %w[AGGREGATE AND AVERAGE AVERAGEA COUNT GEOMEAN MAX MAXA MEDIAN MIN MINA MODE MODE.SNGL OR PRODUCT STDEV STDEV.P
                     STDEV.S STDEVP SUBTOTAL SUM SUMSQ VAR VAR.P VAR.S VARP XOR].to_h { |name| [name, true] }.freeze
     # Take scalars only, so an array argument maps the function over its cells.
     ELEMENTWISE = %w[
       ABS ACOS ACOSH ASIN ASINH ATAN ATAN2 ATANH CEILING CEILING.MATH COMBIN COMBINA COS COSH COT COTH CSC CSCH
       DEGREES EVEN EXP FACT FACTDOUBLE FLOOR FLOOR.MATH INT ISO.CEILING LN LOG LOG10 MOD MROUND ODD POWER QUOTIENT
       RADIANS ROUND ROUNDDOWN ROUNDUP SEC SECH SIGN SIN SINH SQRT SQRTPI TAN TANH TRUNC
-      IF IFERROR IFNA NOT CHAR CLEAN CODE CONCATENATE EXACT FIND LEFT LEN LOWER MID PROPER REPLACE REPT RIGHT SEARCH
+      IF IFERROR IFNA NOT CHAR CLEAN CODE CONCATENATE DOLLAR EXACT FIND FIXED LEFT LEN LOWER MID NUMBERVALUE PROPER REPLACE REPT RIGHT SEARCH
       SUBSTITUTE T TEXT TEXTAFTER TEXTBEFORE TRIM UNICHAR UNICODE UPPER VALUE
       DATE DATEDIF DATEVALUE DAY DAYS DAYS360 EDATE EOMONTH HOUR ISOWEEKNUM MINUTE MONTH SECOND TIME TIMEVALUE
       WEEKDAY WEEKNUM YEAR YEARFRAC
@@ -214,8 +216,19 @@ module Furud
       register(registry, "SUM", 0..255) { |*xs| numeric_values(xs).sum }
       register(registry, "SUMSQ", 1..255) { |*xs| numeric_values(xs).sum { |x| x * x } }
       register(registry, "SUBTOTAL", 2..255) do |function, *xs|
-        name = SUBTOTALS[integer!(function) % 100] if integer!(function).between?(1, 11) || integer!(function).between?(101, 111)
-        name ? registry.call(name, *xs) : ErrorValue.new(code: :value)
+        number = integer!(first_cell(function))
+        next ErrorValue.new(code: :value) unless number.between?(1, 11) || number.between?(101, 111)
+
+        registry.call(SUBTOTALS[number % 100], *xs)
+      end
+      register(registry, "AGGREGATE", 3..255) do |function, option, *xs|
+        number = integer!(first_cell(function)); options = integer!(first_cell(option))
+        raise ArgumentError, "unknown function or option" unless number.between?(1, 19) && options.between?(0, 7)
+
+        # From LARGE on, a function takes one array and a scalar.
+        xs = [xs.first, *xs.drop(1).map { |x| first_cell(x) }] if number >= 14
+        xs = xs.map { |x| array?(x) ? flatten([x]).grep_v(ErrorValue) : x } if [2, 3, 6, 7].include?(options)
+        registry.call(SUBTOTALS[number], *xs)
       end
       register(registry, "SUMPRODUCT", 1..255) do |*xs|
         arrays = xs.map { |x| row_matrix(x) }
@@ -294,9 +307,16 @@ module Furud
         xx, _, xy, = deviations(xs, ys)
         divide(xy, xx)
       end
-      register(registry, "INTERCEPT", 2) do |ys, xs|
-        xx, _, xy, x_mean, y_mean = deviations(xs, ys)
-        y_mean - divide(xy, xx) * x_mean
+      register(registry, "INTERCEPT", 2) { |ys, xs| forecast(0, ys, xs) }
+      %w[FORECAST FORECAST.LINEAR].each { |name| register(registry, name, 3) { |x, ys, xs| forecast(float!(x), ys, xs) } }
+      register(registry, "RSQ", 2) do |ys, xs|
+        xx, yy, xy, = deviations(xs, ys)
+        divide(xy * xy, xx * yy)
+      end
+      register(registry, "FREQUENCY", 2) do |data, bins|
+        limits = numeric_values([bins]); sorted = limits.sort
+        counts = numeric_values([data]).map { |value| sorted.bsearch { |limit| limit >= value } }.tally
+        ArrayValue.new(rows: [*limits.map { |limit| [counts.delete(limit) || 0] }, [counts[nil] || 0]])
       end
       { "STDEV" => "STDEV.S", "STDEVP" => "STDEV.P", "VAR" => "VAR.S", "VARP" => "VAR.P", "MODE" => "MODE.SNGL",
         "RANK" => "RANK.EQ", "PERCENTILE" => "PERCENTILE.INC", "QUARTILE" => "QUARTILE.INC" }.each do |legacy, current|
@@ -376,6 +396,48 @@ module Furud
       register(registry, "T", 1) { |x| x.is_a?(String) ? x : "" }
       register(registry, "TEXT", 2) { |x, pattern| Format.apply(x, Format.parse(text(pattern))).first }
       register(registry, "VALUE", 1) { |s| number!(s) }
+      register(registry, "NUMBERVALUE", 1..3) do |s, decimal = ".", group = ","|
+        separators = [text(decimal)[0], text(group)[0]]
+        raise ArgumentError, "invalid separators" if separators.any?(&:nil?) || separators.uniq.one?
+
+        whole, fraction, extra = text(s).gsub(/\s/, "").split(separators.first, -1)
+        next 0 if whole.nil?
+        raise ArgumentError, "not numeric" if extra || fraction&.include?(separators.last)
+
+        digits = [whole.delete(separators.last), fraction].compact.join(".")
+        percents = digits[/%*\z/].length
+        raise ArgumentError, "not numeric" unless (match = NUMBER_TEXT.match(digits.delete_suffix("%" * percents))) && match[1].empty?
+
+        simplify(decimal(match[0].to_f) / 100**percents)
+      end
+      { "FIXED" => ["%s", "-%s"], "DOLLAR" => ["$%s", "($%s)"] }.each do |name, signs|
+        register(registry, name, name == "FIXED" ? 1..3 : 1..2) do |x, digits = 2, no_commas = false|
+          places = digits.nil? ? 2 : integer!(digits)
+          raise ArgumentError, "too many decimals" if places > 127
+
+          number = number!(x).round(places)
+          pattern = "#{truthy?(no_commas) ? "0" : "#,##0"}#{".#{"0" * places}" if places.positive?}"
+          signs[number.negative? ? 1 : 0] % Format.apply(number.abs, Format.parse(pattern)).first
+        end
+      end
+      register(registry, "TEXTSPLIT", 2..6) do |s, columns, rows = nil, ignore_empty = false, match_mode = 0, pad = ErrorValue.new(code: :na)|
+        by_row, by_column = [rows, columns].map do |delimiters|
+          next if delimiters.nil?
+
+          delimiters = flatten([delimiters]).map { |delimiter| text(delimiter) }
+          raise ArgumentError, "empty delimiter" if delimiters.any?(&:empty?)
+
+          Regexp.new(Regexp.union(delimiters).source, truthy?(match_mode) ? Regexp::IGNORECASE : 0)
+        end
+        raise ArgumentError, "no delimiter" unless by_row || by_column
+
+        split = lambda do |value, pattern|
+          parts = pattern && !value.empty? ? value.split(pattern, -1) : [value]
+          truthy?(ignore_empty) ? parts.reject(&:empty?) : parts
+        end
+        parts = split.call(text(s), by_row).map { |row| split.call(row, by_column) }.reject(&:empty?)
+        parts.empty? ? ErrorValue.new(code: :calc) : rectangle(parts, pad)
+      end
       register(registry, "CHAR", 1) { |x| integer!(x).between?(1, 255) ? integer!(x).chr(Encoding::UTF_8) : ErrorValue.new(code: :value) }
       register(registry, "CODE", 1) { |x| text(x).ord }
       register(registry, "UNICHAR", 1) { |x| integer!(x).positive? ? integer!(x).chr(Encoding::UTF_8) : ErrorValue.new(code: :value) }
@@ -418,21 +480,29 @@ module Furud
         week_number(date_value(d), week_start)
       end
       register(registry, "ISOWEEKNUM", 1) { |d| date_value(d).cweek }
-      register(registry, "NETWORKDAYS", 2..3) do |start, finish, holidays = []|
+      workday_count = lambda do |start, finish, weekend = nil, holidays = []|
+        weekend = weekend_days(weekend)
         holidays = flatten([holidays]).compact.to_set { |d| date_value(d) }
         a = date_value(start); b = date_value(finish); sign = a <= b ? 1 : -1
-        (([a, b].min)..([a, b].max)).count { |d| ![0, 6].include?(d.wday) && !holidays.include?(d) } * sign
+        (([a, b].min)..([a, b].max)).count { |d| !weekend.include?(d.wday) && !holidays.include?(d) } * sign
       end
-      register(registry, "WORKDAY", 2..3) do |start, days, holidays = []|
+      workday_after = lambda do |start, days, weekend = nil, holidays = []|
+        weekend = weekend_days(weekend)
+        raise ArgumentError, "every day is a weekend" if weekend.length == 7
+
         holidays = flatten([holidays]).compact.to_set { |d| date_value(d) }
         date = date_value(start); remaining = integer!(days).abs; direction = integer!(days).negative? ? -1 : 1
         while remaining.positive?
           date += direction
           raise RangeError if date.year > 9999 || date < EPOCH
 
-          remaining -= 1 unless [0, 6].include?(date.wday) || holidays.include?(date)
+          remaining -= 1 unless weekend.include?(date.wday) || holidays.include?(date)
         end
         date
+      end
+      { "NETWORKDAYS" => workday_count, "WORKDAY" => workday_after }.each do |name, function|
+        register(registry, name, 2..3) { |start, finish, holidays = []| function.call(start, finish, nil, holidays) }
+        register(registry, "#{name}.INTL", 2..4, &function)
       end
       register(registry, "YEARFRAC", 2..3) { |a, b, basis = 0| year_fraction(date_value(a), date_value(b), integer!(basis)) }
     end
@@ -611,12 +681,52 @@ module Furud
           stacks = xs.map { |x| name == "HSTACK" ? row_matrix(x).transpose : row_matrix(x) }
           raise ArgumentError, "array must not be empty" if stacks.any?(&:empty?)
 
-          width = stacks.map { |rows| rows.first.length }.max
-          raise RangeError, "array is too large" if stacks.sum(&:length) * width > MAX_CELLS
-
-          rows = stacks.flatten(1).map { |row| row + [ErrorValue.new(code: :na)] * (width - row.length) }
-          ArrayValue.new(rows: name == "HSTACK" ? rows.transpose : rows)
+          stacked = rectangle(stacks.flatten(1), ErrorValue.new(code: :na))
+          name == "HSTACK" ? ArrayValue.new(rows: stacked.rows.transpose) : stacked
         end
+      end
+      %w[CHOOSEROWS CHOOSECOLS].each do |name|
+        register(registry, name, 2..255) do |x, *numbers|
+          lines = name == "CHOOSECOLS" ? row_matrix(x).transpose : row_matrix(x)
+          numbers = flatten(numbers).map { |number| integer!(number) }
+          raise ArgumentError, "no such row or column" unless numbers.all? { |number| number.abs.between?(1, lines.length) }
+          raise RangeError, "array is too large" if numbers.length * lines.first.length > MAX_CELLS
+
+          chosen = numbers.map { |number| lines[number.positive? ? number - 1 : number] }
+          ArrayValue.new(rows: name == "CHOOSECOLS" ? chosen.transpose : chosen)
+        end
+      end
+      %w[TOCOL TOROW].each do |name|
+        register(registry, name, 1..3) do |x, ignore = 0, by_column = false|
+          skipped = integer!(ignore)
+          raise ArgumentError, "unknown ignore value" unless skipped.between?(0, 3)
+
+          rows = row_matrix(x)
+          cells = (truthy?(by_column) ? rows.transpose : rows).flatten(1)
+          cells = cells.compact if skipped.odd?
+          cells = cells.grep_v(ErrorValue) if skipped >= 2
+          next ErrorValue.new(code: :calc) if cells.empty?
+
+          ArrayValue.new(rows: name == "TOCOL" ? cells.zip : [cells])
+        end
+      end
+      %w[WRAPROWS WRAPCOLS].each do |name|
+        register(registry, name, 2..3) do |x, count, pad = ErrorValue.new(code: :na)|
+          rows = row_matrix(x)
+          raise ArgumentError, "expected one row or column" unless rows.length == 1 || rows.first.length == 1
+
+          wrapped = rectangle(rows.flatten(1).each_slice(position!(count) + 1).to_a, pad)
+          name == "WRAPCOLS" ? ArrayValue.new(rows: wrapped.rows.transpose) : wrapped
+        end
+      end
+      register(registry, "EXPAND", 2..4) do |x, rows, columns = nil, pad = ErrorValue.new(code: :na)|
+        cells = row_matrix(x)
+        height = rows.nil? ? cells.length : integer!(rows)
+        width = columns.nil? ? cells.first.length : integer!(columns)
+        raise ArgumentError, "array cannot shrink" if height < cells.length || width < cells.first.length
+        raise RangeError, "array is too large" if height * width > MAX_CELLS
+
+        ArrayValue.new(rows: Array.new(height) { |row| Array.new(width) { |column| row < cells.length && column < cells.first.length ? cells[row][column] : pad } })
       end
       unique = lambda do |array, by_col = false, exactly_once = false|
         rows = matrix(array)
@@ -652,12 +762,16 @@ module Furud
       end
       %w[IPMT PPMT].each do |name|
         register(registry, name, 4..6) do |rate, period, periods, present, future = 0, timing = 0|
-          r = float!(rate); per = float!(period); n = float!(periods); pv = float!(present); type = float!(timing)
-          raise RangeError unless per.between?(1, n)
+          interest, principal = payment_parts(float!(rate), float!(period), float!(periods), float!(present), float!(future), float!(timing))
+          name == "IPMT" ? interest : principal
+        end
+      end
+      %w[CUMIPMT CUMPRINC].each do |name|
+        register(registry, name, 6) do |rate, periods, present, first, last, timing|
+          r = float!(rate); n = float!(periods); pv = float!(present); from = integer!(first); to = integer!(last); type = integer!(timing)
+          raise RangeError unless r.positive? && pv.positive? && from.between?(1, to) && to <= n && [0, 1].include?(type) && to - from < MAX_PERIODS
 
-          pmt = payment_amount(r, n, pv, float!(future), type)
-          interest = type.zero? ? future_value(r, per - 1, pmt, pv, type) * r : per == 1 ? 0.0 : future_value(r, per - 1, pmt, pv, type) * r / (1 + r)
-          name == "IPMT" ? interest : pmt - interest
+          (from..to).sum { |period| payment_parts(r, period, n, pv, 0.0, type)[name == "CUMIPMT" ? 0 : 1] }
         end
       end
       register(registry, "NPER", 3..5) do |rate, payment, present, future = 0, timing = 0|
@@ -670,6 +784,8 @@ module Furud
       register(registry, "IRR", 1..2) do |*args|
         irr(numeric_values([args.fetch(0)]), float!(args.fetch(1, 0.1)))
       end
+      register(registry, "XNPV", 3) { |rate, values, dates| xnpv(float!(rate), dated_values(values, dates)) }
+      register(registry, "XIRR", 2..3) { |values, dates, guess = 0.1| xirr(dated_values(values, dates), guess.nil? ? 0.1 : float!(guess)) }
       register(registry, "MIRR", 3) { |values, finance, reinvestment| mirr(numeric_values([values]), float!(finance), float!(reinvestment)) }
       register(registry, "RATE", 3..6) { |periods, payment, present, future = 0, timing = 0, guess = 0.1| rate(float!(periods), float!(payment), float!(present), float!(future), float!(timing), float!(guess)) }
       register(registry, "SLN", 3) { |cost, salvage, life| divide(float!(cost) - float!(salvage), float!(life)) }
@@ -834,6 +950,11 @@ module Furud
       x_mean, y_mean = pairs.transpose.map { |values| values.sum / values.length }
       centered = pairs.map { |x, y| [x - x_mean, y - y_mean] }
       [centered.sum { |x, _| x * x }, centered.sum { |_, y| y * y }, centered.sum { |x, y| x * y }, x_mean, y_mean]
+    end
+
+    def forecast(x, ys, xs)
+      xx, _, xy, x_mean, y_mean = deviations(xs, ys)
+      y_mean + divide(xy, xx) * (x - x_mean)
     end
 
     def percentile(values, fraction, inclusive:)
@@ -1078,6 +1199,17 @@ module Furud
       (first..last).map { |index| [index] }
     end
 
+    # The option arguments of SUBTOTAL and AGGREGATE arrive as arrays when they are cells.
+    def first_cell(value) = array?(value) ? flatten([value]).first : value
+
+    # Fills short rows up to the longest one.
+    def rectangle(rows, pad)
+      width = rows.map(&:length).max
+      raise RangeError, "array is too large" if rows.length * width > MAX_CELLS
+
+      ArrayValue.new(rows: rows.map { |row| row + [pad] * (width - row.length) })
+    end
+
     def matrix(value)
       value.is_a?(ArrayValue) ? value.rows : value.is_a?(Array) ? value : [[value]]
     end
@@ -1126,6 +1258,22 @@ module Furud
       when 11..17 then (date.wday - (type - 10)) % 7 + 1
       else raise RangeError
       end
+    end
+
+    # Weekend codes 1 to 7 are two days from Saturday on, 11 to 17 are one day from Sunday on.
+    # Text has a digit for each day from Monday, where 1 is a day off.
+    def weekend_days(code)
+      if code.is_a?(String)
+        raise ArgumentError, "invalid weekend" unless code.match?(/\A[01]{7}\z/)
+
+        return (0..6).select { |day| code[day - 1] == "1" }
+      end
+
+      number = code.nil? ? 1 : integer!(code)
+      return [(number + 5) % 7, (number + 6) % 7] if number.between?(1, 7)
+      raise RangeError, "unknown weekend" unless number.between?(11, 17)
+
+      [number - 11]
     end
 
     def days360(first, last, european)
@@ -1181,6 +1329,45 @@ module Furud
 
       growth = (1 + rate)**periods
       -(rate * (future + present * growth)) / ((1 + rate * timing) * (growth - 1))
+    end
+
+    # The interest and the principal of one payment.
+    def payment_parts(rate, period, periods, present, future, timing)
+      raise RangeError unless period.between?(1, periods)
+
+      payment = payment_amount(rate, periods, present, future, timing)
+      interest = future_value(rate, period - 1, payment, present, timing) * rate
+      interest = period == 1 ? 0.0 : interest / (1 + rate) unless timing.zero?
+      [interest, payment - interest]
+    end
+
+    # Pairs of an amount and the years since the first date.
+    def dated_values(values, dates)
+      amounts = flatten([values]).map { |value| float!(value) }
+      days = flatten([dates]).map { |date| date_value(date) }
+      raise RangeError, "dates and values differ" if amounts.length != days.length || days.any? { |day| day < days.first }
+
+      amounts.zip(days.map { |day| (day - days.first).to_i / 365.0 })
+    end
+
+    def xnpv(rate, flows)
+      raise RangeError unless rate > -1
+
+      flows.sum { |amount, years| amount / (1 + rate)**years }
+    end
+
+    def xirr(flows, guess)
+      raise RangeError unless guess > -1 && flows.map(&:first).minmax.then { |low, high| low.negative? && high.positive? }
+
+      100.times do
+        slope = flows.sum { |amount, years| -years * amount / (1 + guess)**(years + 1) }
+        # A step never passes half the way to -100%, where the value has no meaning.
+        following = [guess - divide(xnpv(guess, flows), slope), (guess - 1) / 2].max
+        return following if (following - guess).abs < 1e-10
+
+        guess = following
+      end
+      ErrorValue.new(code: :num)
     end
 
     def irr(values, guess = 0.1)
