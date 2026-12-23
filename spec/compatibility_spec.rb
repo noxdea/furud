@@ -274,6 +274,15 @@ RSpec.describe "spreadsheet compatibility" do
     end
   end
 
+  it "reports a cleared cell even while the source still holds its value" do
+    reference = Furud::Reference.new(row: 1, column: 1)
+    engine = Furud::Engine.new({reference => 5})
+    engine.set(reference, 5)
+    engine.recalculate
+    engine.clear(reference)
+    expect(engine.recalculate).to eq([reference])
+  end
+
   describe Furud::Format do
     it "renders numbers, dates, durations, and text the way Excel displays them" do
       cases = [

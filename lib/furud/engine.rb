@@ -122,7 +122,8 @@ module Furud
 
       changed = recalculated.select do |reference|
         previous = @previous_values.delete(reference)
-        previous != value_without_recalculation(reference)
+        # The source can still hold what a cleared cell had, which hides the change.
+        !@values.key?(reference) || previous != value_without_recalculation(reference)
       end
       spill_cells = previous_spills.keys | @spill_values.keys
       changed.concat(spill_cells.select { |reference| previous_spills[reference] != @spill_values[reference] })
