@@ -5,6 +5,7 @@ require_relative "furud/types"
 require_relative "furud/formula"
 require_relative "furud/functions"
 require_relative "furud/format"
+require_relative "furud/cell_index"
 require_relative "furud/engine"
 
 module Furud

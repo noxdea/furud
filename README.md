@@ -54,13 +54,13 @@ copied = Furud::Formula.translate(ast, from: origin, to: Furud::Reference.new(sh
 adjusted = Furud::Formula.adjust(ast, type: :insert_rows, sheet: "Sales", at: 2, count: 1)
 ```
 
-The parser supports A1 and R1C1 cell references, absolute and relative markers, quoted sheet names, cell ranges, named ranges, arrays, Excel-style operator precedence, comparison and concatenation operators, errors, unary signs, percentages, and function calls. Unqualified references resolve against the formula's origin sheet. Parse failures raise `Furud::ParseError`; they are not silently evaluated as partial formulas.
+The parser supports A1 and R1C1 cell references, absolute and relative markers, quoted sheet names, cell ranges, whole columns and rows such as `A:C` and `1:3`, named ranges, arrays, Excel-style operator precedence, comparison and concatenation operators, errors, unary signs, percentages, and function calls. Unqualified references resolve against the formula's origin sheet. Parse failures raise `Furud::ParseError`; they are not silently evaluated as partial formulas.
 
-`Engine#insert_rows`, `#delete_rows`, `#insert_columns`, and `#delete_columns` adjust formulas and move cells stored by the engine. The host remains responsible for applying the same structural edit to its own source storage.
+`Engine#insert_rows`, `#delete_rows`, `#insert_columns`, and `#delete_columns` adjust formulas and defined names and move cells stored by the engine. The host remains responsible for applying the same structural edit to its own source storage.
 
 ## Calculation and functions
 
-The default registry contains 192 functions across arithmetic, statistics, logic, text, dates, lookup/information, and basic finance. It is extensible:
+The default registry contains 225 functions across arithmetic, statistics, logic, text, dates, lookup/information, and basic finance. It is extensible:
 
 ```ruby
 functions = Furud::Functions.standard
@@ -68,13 +68,13 @@ functions.register("DOUBLE", arity: 1) { |number| number * 2 }
 engine = Furud::Engine.new(source, functions: functions)
 ```
 
-The function count describes registered names, not complete Excel compatibility. The covered standard-function cases have explicit expected values, but this is not a claim of full Excel parity. `XLOOKUP` supports exact, forward searches over one-dimensional horizontal or vertical lookup arrays, including corresponding row/column results; approximate and wildcard matching, reverse search, and binary search are not implemented and return `#VALUE!`. `INDIRECT` resolves A1 references in `Engine` formulas, but not R1C1 references. `OFFSET` also requires `Engine` formula context. `ISFORMULA` requires `Engine` reference context; calling it directly through the function registry returns `false`. `CELL` is a deliberate v1 limitation and returns `#VALUE!` because workbook/file metadata is not available to the formula engine. Financial solvers use bounded numeric iteration, so difficult or multiple-root cases may not converge to Excel's chosen result; formula coercion and advanced statistical/date edge cases are also not exhaustive.
+The function count describes registered names, not complete Excel compatibility. The covered standard-function cases have explicit expected values, but this is not a claim of full Excel parity. `XLOOKUP` and `XMATCH` support exact, next-smaller, next-larger, and wildcard matching, searching from either end; their binary search modes scan the array and give the same result as Excel on sorted data. As in Excel, `MATCH`, `VLOOKUP`, and `HLOOKUP` match approximately unless told otherwise, so pass `0` or `FALSE` for an exact match on unsorted data. `VLOOKUP` and `HLOOKUP` still return an exact match first when one exists. `INDIRECT` resolves A1 references in `Engine` formulas, but not R1C1 references. `OFFSET` also requires `Engine` formula context. `ISFORMULA` requires `Engine` reference context; calling it directly through the function registry returns `false`. `CELL` is a deliberate v1 limitation and returns `#VALUE!` because workbook/file metadata is not available to the formula engine. Financial solvers use bounded numeric iteration, so difficult or multiple-root cases may not converge to Excel's chosen result; formula coercion and advanced statistical/date edge cases are also not exhaustive.
 
 Formula errors are values: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#N/A`, `#NUM!`, `#CYCLE!`, `#CALC!`, and `#SPILL!` for occupied array spill areas. Errors propagate through calculations; `IF`, `IFERROR`, `IFNA`, and `FILTER` handle only the errors relevant to their selected result. `iterative: true` enables bounded fixed-point evaluation for circular formulas.
 
 Array constants and dynamic-array functions such as `SEQUENCE`, `TRANSPOSE`, and `UNIQUE` return a top-left value and spill into adjacent empty cells. Furud never overwrites non-empty cells; a blocked spill returns `#SPILL!`.
 
-Array support is an MVP subset: rectangular constants, scalar broadcasting, and selected functions (`SEQUENCE`, `SORT`, `TRANSPOSE`, `UNIQUE`, `FILTER`) are supported. `FILTER` accepts row or column masks and an optional empty-result fallback. `UNIQUE` compares rows by default or columns with `by_col`, and `exactly_once` keeps only rows or columns that occur once; its mode arguments accept logical values or `0`/`1`, and an empty result is `#CALC!`. Full spreadsheet dynamic-array semantics are not.
+Array support is a subset: rectangular constants, operators and single-value functions applied to each element, and the array functions `SEQUENCE`, `SORT`, `SORTBY`, `TRANSPOSE`, `UNIQUE`, `FILTER`, `TAKE`, `DROP`, `HSTACK`, and `VSTACK` are supported. One array holds at most 1,000,000 cells; larger results are `#NUM!`. A whole column or row is read up to the last populated cell of its sheet, which needs a source that is a Hash or implements `each_in`; without either it is `#NUM!`. `FILTER` accepts row or column masks and an optional empty-result fallback. `UNIQUE` compares rows by default or columns with `by_col`, and `exactly_once` keeps only rows or columns that occur once; its mode arguments accept logical values or `0`/`1`, and an empty result is `#CALC!`. Full spreadsheet dynamic-array semantics are not.
 
 ## Number formats
 
@@ -87,7 +87,7 @@ Furud::Format.apply(Date.new(2026, 9, 23), Furud::Format.parse("yyyy/mm/dd"))
 Furud::Format.infer("12,5", locale: :de) # => [12.5, "0.00"]
 ```
 
-Common numeric/date tokens, up to four sections, positive/negative/zero/text selection, simple numeric conditions, named colors, decimal/grouping locale marks, percentages, and quoted literals are supported. This is a formatting engine for spreadsheet display, not an XLSX compatibility layer; unsupported Excel format directives are preserved as literal text where possible.
+Common numeric/date tokens, including scientific notation, thousands scaling, elapsed time such as `[h]:mm`, AM/PM, and currency symbols such as `[$€-407]`, up to four sections, positive/negative/zero/text selection, simple numeric conditions, named colors, decimal/grouping locale marks, percentages, and quoted literals are supported. This is a formatting engine for spreadsheet display, not an XLSX compatibility layer; unsupported Excel format directives are preserved as literal text where possible.
 
 ## Development
 

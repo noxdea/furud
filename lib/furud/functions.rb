@@ -6,22 +6,50 @@ require "set"
 
 module Furud
   module Functions
-    Entry = Struct.new(:name, :arity, :volatile, :implementation, keyword_init: true) do
-      ERROR_HANDLERS = %w[IF IFERROR IFNA FILTER COUNTIF COUNTIFS SUMIF SUMIFS AVERAGEIF AVERAGEIFS].freeze
+    MAX_CELLS = 1_000_000
+    MAX_TEXT = 32_767
+    MAX_PERIODS = 100_000
 
+    SUBTOTALS = %w[_ AVERAGE COUNT COUNTA MAX MIN PRODUCT STDEV.S STDEV.P SUM VAR.S VAR.P].freeze
+
+    # Receive every error argument and decide themselves what to do with it.
+    ERROR_HANDLERS = %w[IF IFERROR IFNA FILTER ISBLANK ISERR ISERROR ISNA ISNUMBER ISTEXT ISNONTEXT ISLOGICAL
+                        ISREF ISFORMULA ERROR.TYPE TYPE COUNT COUNTA XLOOKUP].freeze
+    # Propagate an error passed directly, but look past errors inside an array.
+    ARRAY_ERROR_HANDLERS = %w[COUNTIF COUNTIFS SUMIF SUMIFS AVERAGEIF AVERAGEIFS MAXIFS MINIFS COUNTBLANK
+                              ROWS COLUMNS INDEX MATCH XMATCH VLOOKUP HLOOKUP LOOKUP TRANSPOSE
+                              TAKE DROP HSTACK VSTACK].freeze
+    # Skip text and logicals in a referenced cell, as they do inside a range.
+    AGGREGATES = %w[AND AVERAGE AVERAGEA COUNT GEOMEAN MAX MAXA MEDIAN MIN MINA MODE MODE.SNGL OR PRODUCT STDEV STDEV.P
+                    STDEV.S STDEVP SUBTOTAL SUM SUMSQ VAR VAR.P VAR.S VARP XOR].to_h { |name| [name, true] }.freeze
+    # Take scalars only, so an array argument maps the function over its cells.
+    ELEMENTWISE = %w[
+      ABS ACOS ACOSH ASIN ASINH ATAN ATAN2 ATANH CEILING CEILING.MATH COMBIN COMBINA COS COSH COT COTH CSC CSCH
+      DEGREES EVEN EXP FACT FACTDOUBLE FLOOR FLOOR.MATH INT ISO.CEILING LN LOG LOG10 MOD MROUND ODD POWER QUOTIENT
+      RADIANS ROUND ROUNDDOWN ROUNDUP SEC SECH SIGN SIN SINH SQRT SQRTPI TAN TANH TRUNC
+      IF IFERROR IFNA NOT CHAR CLEAN CODE CONCATENATE EXACT FIND LEFT LEN LOWER MID PROPER REPLACE REPT RIGHT SEARCH
+      SUBSTITUTE T TEXT TEXTAFTER TEXTBEFORE TRIM UNICHAR UNICODE UPPER VALUE
+      DATE DATEDIF DATEVALUE DAY DAYS DAYS360 EDATE EOMONTH HOUR ISOWEEKNUM MINUTE MONTH SECOND TIME TIMEVALUE
+      WEEKDAY WEEKNUM YEAR YEARFRAC
+      ERROR.TYPE ISBLANK ISERR ISERROR ISEVEN ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD ISTEXT N
+    ].to_h { |name| [name, true] }.freeze
+
+    Entry = Struct.new(:name, :arity, :volatile, :implementation, keyword_init: true) do
       def call(*args)
         return ErrorValue.new(code: :value) unless arity_match?(args.length)
-        unless handles_errors?
-          error = args.lazy.map { |value| first_error(value) }.find(&:itself)
+        return Functions.broadcast(args) { |*cells| call(*cells) } if ELEMENTWISE[name] && args.any?(ArrayValue)
+
+        unless ERROR_HANDLERS.include?(name)
+          error = ARRAY_ERROR_HANDLERS.include?(name) ? args.find { |value| value.is_a?(ErrorValue) } : Functions.first_error(args)
           return error if error
         end
 
-        implementation.call(*args)
+        Functions.finite(implementation.call(*args))
       rescue ZeroDivisionError
         ErrorValue.new(code: :div0)
       rescue Math::DomainError, RangeError
         ErrorValue.new(code: :num)
-      rescue ArgumentError, TypeError, FloatDomainError
+      rescue ArgumentError, TypeError, IndexError, EncodingError
         ErrorValue.new(code: :value)
       end
 
@@ -35,18 +63,6 @@ module Furud
         when Range then arity.cover?(count)
         when Array then arity.include?(count)
         else true
-        end
-      end
-
-      def handles_errors?
-        ERROR_HANDLERS.include?(name) || name.start_with?("IS") || name == "ERROR.TYPE"
-      end
-
-      def first_error(value)
-        case value
-        when ErrorValue then value
-        when ArrayValue then value.rows.flatten.find { |cell| cell.is_a?(ErrorValue) }
-        when Array then value.flatten.find { |cell| cell.is_a?(ErrorValue) }
         end
       end
     end
@@ -90,6 +106,43 @@ module Furud
 
     module_function
 
+    def first_error(values)
+      values.each do |value|
+        case value
+        when ErrorValue then return value
+        when ArrayValue, Array
+          rows = value.is_a?(ArrayValue) ? value.rows : value
+          error = first_error(rows)
+          return error if error
+        end
+      end
+      nil
+    end
+
+    def finite(value)
+      case value
+      when Float then value.finite? ? value : ErrorValue.new(code: :num)
+      when Integer then value.bit_length > 1_024 ? ErrorValue.new(code: :num) : value
+      when Complex then ErrorValue.new(code: :num)
+      else value
+      end
+    end
+
+    def broadcast(values)
+      matrices = values.map { |value| row_matrix(value) }
+      height = matrices.map(&:length).max
+      width = matrices.map { |rows| rows.first.length }.max
+      raise ArgumentError, "array shapes differ" unless matrices.all? do |rows|
+        [1, height].include?(rows.length) && [1, width].include?(rows.first.length)
+      end
+      raise RangeError, "array is too large" if height * width > MAX_CELLS
+
+      ArrayValue.new(rows: Array.new(height) do |row|
+        lines = matrices.map { |rows| rows[rows.length == 1 ? 0 : row] }
+        Array.new(width) { |column| yield(*lines.map { |line| line[line.length == 1 ? 0 : column] }) }
+      end)
+    end
+
     def standard
       (@standard ||= build_standard).dup
     end
@@ -118,28 +171,30 @@ module Furud
         "ODD" => ->(x) { n = x.abs.ceil; n.even? ? (n + 1) * (x.negative? ? -1 : 1) : n * (x.negative? ? -1 : 1) },
         "FACT" => ->(x) { factorial(x) }, "FACTDOUBLE" => ->(x) { double_factorial(x) },
         "SQRTPI" => ->(x) { Math.sqrt(Math::PI * x) }, "SEC" => ->(x) { 1 / Math.cos(x) },
-        "SECH" => ->(x) { 1 / Math.cosh(x) }, "CSC" => ->(x) { 1 / Math.sin(x) },
-        "CSCH" => ->(x) { 1 / Math.sinh(x) }, "COT" => ->(x) { 1 / Math.tan(x) },
-        "COTH" => ->(x) { 1 / Math.tanh(x) }
+        "SECH" => ->(x) { 1 / Math.cosh(x) }, "CSC" => ->(x) { divide(1, Math.sin(x)) },
+        "CSCH" => ->(x) { divide(1, Math.sinh(x)) }, "COT" => ->(x) { divide(1, Math.tan(x)) },
+        "COTH" => ->(x) { divide(1, Math.tanh(x)) }
       }
       unary.each do |name, fn|
         register(registry, name, 1) { |x| fn.call(number!(x)) }
       end
-      register(registry, "TRUNC", 1..2) { |x, digits = 0| truncate_decimal(number!(x), integer!(digits)) }
+      register(registry, "TRUNC", 1..2) { |x, digits = 0| round_toward(number!(x), integer!(digits), :truncate) }
       register(registry, "PI", 0) { Math::PI }
       register(registry, "RAND", 0, volatile: true) { rand }
       register(registry, "RANDBETWEEN", 2, volatile: true) { |a, b| rand(integer!(a)..integer!(b)) }
-      register(registry, "POWER", 2) { |a, b| number!(a)**number!(b) }
-      register(registry, "MOD", 2) { |a, b| number!(a) % number!(b) }
-      register(registry, "QUOTIENT", 2) { |a, b| (number!(a) / number!(b)).truncate }
+      register(registry, "POWER", 2) { |a, b| power(number!(a), number!(b)) }
+      register(registry, "MOD", 2) { |a, b| modulo(number!(a), number!(b)) }
+      register(registry, "QUOTIENT", 2) { |a, b| (number!(a).to_r / number!(b).to_r).truncate }
       register(registry, "ATAN2", 2) { |x, y| Math.atan2(number!(y), number!(x)) }
-      register(registry, "LOG", 1..2) { |x, base = 10| Math.log(number!(x), number!(base)) }
+      register(registry, "LOG", 1..2) { |x, base = 10| logarithm(number!(x), number!(base)) }
       register(registry, "ROUND", 1..2) { |x, n = 0| number!(x).round(integer!(n)) }
-      register(registry, "ROUNDDOWN", 1..2) { |x, n = 0| truncate_decimal(number!(x), integer!(n)) }
-      register(registry, "ROUNDUP", 1..2) { |x, n = 0| round_up(number!(x), integer!(n)) }
+      register(registry, "ROUNDDOWN", 1..2) { |x, n = 0| round_toward(number!(x), integer!(n), :truncate) }
+      register(registry, "ROUNDUP", 1..2) { |x, n = 0| number!(x).then { |value| round_toward(value, integer!(n), value.negative? ? :floor : :ceil) } }
       %w[FLOOR CEILING FLOOR.MATH CEILING.MATH ISO.CEILING].each do |name|
         register(registry, name, 1..3) do |number, significance = 1, mode = 0|
-          floor_ceiling(number!(number), number!(significance), name.start_with?("CEILING", "ISO"), number!(mode))
+          value = number!(number); step = number!(significance)
+          step = step.abs if name.end_with?(".MATH") || name == "ISO.CEILING"
+          floor_ceiling(value, step, name.start_with?("CEILING", "ISO"), number!(mode))
         end
       end
       register(registry, "MROUND", 2) do |x, multiple|
@@ -155,26 +210,26 @@ module Furud
       register(registry, "MULTINOMIAL", 1..100) { |*xs| factorial(xs.sum { |x| integer!(x) }) / xs.reduce(1) { |p, x| p * factorial(integer!(x)) } }
       register(registry, "GCD", 1..255) { |*xs| xs.map { |x| integer!(x).abs }.reduce(0, :gcd) }
       register(registry, "LCM", 1..255) { |*xs| xs.map { |x| integer!(x).abs }.reduce(1) { |a, b| a.zero? || b.zero? ? 0 : a.lcm(b) } }
-      register(registry, "PRODUCT", 1..255) { |*xs| numeric_values(xs).reduce(1, :*) }
+      register(registry, "PRODUCT", 1..255) { |*xs| numeric_values(xs).then { |values| values.empty? ? 0 : values.reduce(:*) } }
       register(registry, "SUM", 0..255) { |*xs| numeric_values(xs).sum }
       register(registry, "SUMSQ", 1..255) { |*xs| numeric_values(xs).sum { |x| x * x } }
       register(registry, "SUBTOTAL", 2..255) do |function, *xs|
-        values = numeric_values(xs)
-        case integer!(function)
-        when 1, 101 then average(values)
-        when 2, 102 then xs.flatten.count { |x| numeric?(x) }
-        when 4, 104 then values.max || 0
-        when 5, 105 then values.min || 0
-        when 9, 109 then values.sum
-        else ErrorValue.new(code: :value)
-        end
+        name = SUBTOTALS[integer!(function) % 100] if integer!(function).between?(1, 11) || integer!(function).between?(101, 111)
+        name ? registry.call(name, *xs) : ErrorValue.new(code: :value)
+      end
+      register(registry, "SUMPRODUCT", 1..255) do |*xs|
+        arrays = xs.map { |x| row_matrix(x) }
+        raise ArgumentError, "array shapes differ" unless arrays.map { |rows| [rows.length, rows.first.length] }.uniq.one?
+
+        columns = arrays.map { |rows| rows.flatten(1).map { |value| numeric?(value) ? number!(value) : 0 } }
+        columns.first.zip(*columns.drop(1)).sum { |values| values.reduce(:*) }
       end
     end
 
     def register_statistics(registry)
       register(registry, "AVERAGE", 1..255) { |*xs| average(numeric_values(xs)) }
-      register(registry, "AVERAGEA", 1..255) { |*xs| vals = flatten(xs).map { |x| x.nil? ? 0 : (x == true ? 1 : x == false || x.is_a?(String) ? 0 : number!(x)) }; average(vals) }
-      register(registry, "COUNT", 1..255) { |*xs| flatten(xs).count { |x| numeric?(x) } }
+      register(registry, "AVERAGEA", 1..255) { |*xs| average(comparable_values(xs)) }
+      register(registry, "COUNT", 1..255) { |*xs| xs.sum { |x| array?(x) ? flatten([x]).count { |cell| numeric?(cell) } : countable?(x) ? 1 : 0 } }
       register(registry, "COUNTA", 1..255) { |*xs| flatten(xs).count { |x| !x.nil? && x != "" } }
       register(registry, "COUNTBLANK", 1) { |x| flatten([x]).count { |v| v.nil? || v == "" } }
       register(registry, "MAX", 1..255) { |*xs| numeric_values(xs).max || 0 }
@@ -186,66 +241,75 @@ module Furud
         values = numeric_values(xs)
         frequencies = values.tally
         max = frequencies.values.max
-        max && max > 1 ? frequencies.select { |_, count| count == max }.keys.min : ErrorValue.new(code: :na)
+        max && max > 1 ? frequencies.key(max) : ErrorValue.new(code: :na)
       end
-      register(registry, "LARGE", 2) { |array, k| numeric_values([array]).sort.reverse.fetch(integer!(k) - 1) { ErrorValue.new(code: :num) } }
-      register(registry, "SMALL", 2) { |array, k| numeric_values([array]).sort.fetch(integer!(k) - 1) { ErrorValue.new(code: :num) } }
-      register(registry, "STDEV.S", 1..255) { |*xs| deviation(numeric_values(xs), sample: true) }
-      register(registry, "STDEV.P", 1..255) { |*xs| deviation(numeric_values(xs), sample: false) }
-      register(registry, "VAR.S", 1..255) do |*xs|
-        result = deviation(numeric_values(xs), sample: true)
-        result.is_a?(ErrorValue) ? result : result**2
-      end
-      register(registry, "VAR.P", 1..255) do |*xs|
-        result = deviation(numeric_values(xs), sample: false)
-        result.is_a?(ErrorValue) ? result : result**2
-      end
-      register(registry, "COUNTIF", 2) { |range, criteria| flatten([range]).count { |x| criterion_match?(x, criteria) } }
-      register(registry, "COUNTIFS", 2..255) do |*xs|
-        ranges = xs.each_slice(2).map { |range, criteria| [flatten([range]), criteria] }
-        if xs.length.odd?
-          ErrorValue.new(code: :value)
-        else
-          size = ranges.first.first.length
-          ranges.all? { |values, _| values.length == size } ? (0...size).count { |i| ranges.all? { |values, criteria| criterion_match?(values[i], criteria) } } : ErrorValue.new(code: :value)
+      register(registry, "LARGE", 2) { |array, k| numeric_values([array]).sort.reverse.fetch(position!(k)) { ErrorValue.new(code: :num) } }
+      register(registry, "SMALL", 2) { |array, k| numeric_values([array]).sort.fetch(position!(k)) { ErrorValue.new(code: :num) } }
+      register(registry, "VAR.S", 1..255) { |*xs| variance(numeric_values(xs), sample: true) }
+      register(registry, "VAR.P", 1..255) { |*xs| variance(numeric_values(xs), sample: false) }
+      %w[S P].each do |kind|
+        register(registry, "STDEV.#{kind}", 1..255) do |*xs|
+          result = variance(numeric_values(xs), sample: kind == "S")
+          result.is_a?(ErrorValue) ? result : Math.sqrt(result)
         end
       end
-      register(registry, "SUMIF", 2..3) do |range, criteria, sum_range = range|
-        values = flatten([range]); sums = flatten([sum_range])
-        values.each_index.sum { |i| criterion_match?(values[i], criteria) ? number_or_zero(sums[i]) : 0 }
-      end
-      register(registry, "SUMIFS", 3..255) do |sum_range, *xs|
-        sum_rows = row_matrix(sum_range); ranges = xs.each_slice(2).map { |r, c| [row_matrix(r), c] }
-        if xs.length.odd?
-          ErrorValue.new(code: :value)
-        elsif ranges.any? { |rows, _| rows.map(&:length) != sum_rows.map(&:length) }
-          ErrorValue.new(code: :value)
-        else
-          sums = sum_rows.flatten
-          ranges = ranges.map { |rows, criteria| [rows.flatten, criteria] }
-          (0...sums.length).sum { |i| ranges.all? { |values, criteria| values[i] && criterion_match?(values[i], criteria) } ? number_or_zero(sums[i]) : 0 }
+      register(registry, "COUNTIF", 2) { |range, criteria| flatten([range]).count(&criterion(criteria)) }
+      register(registry, "COUNTIFS", 2..255) { |*xs| matching_indices(xs.first, xs).length }
+      { "SUM" => :sum.to_proc, "AVERAGE" => method(:average) }.each do |name, summary|
+        register(registry, "#{name}IF", 2..3) do |range, criteria, values = range|
+          test = criterion(criteria)
+          cells = flatten([range])
+          summarize(values, cells.each_index.select { |index| test.call(cells[index]) }, &summary)
         end
       end
-      register(registry, "AVERAGEIF", 2..3) do |range, criteria, average_range = range|
-        pairs = flatten([range]).zip(flatten([average_range])).select { |value, _| criterion_match?(value, criteria) }
-        average(pairs.map { |_, value| number_or_zero(value) })
+      { "SUM" => :sum.to_proc, "AVERAGE" => method(:average), "MAX" => ->(numbers) { numbers.max || 0 },
+        "MIN" => ->(numbers) { numbers.min || 0 } }.each do |name, summary|
+        register(registry, "#{name}IFS", 3..255) { |values, *xs| summarize(values, matching_indices(values, xs), &summary) }
       end
-      register(registry, "AVERAGEIFS", 3..255) do |average_range, *xs|
-        vals = flatten([average_range]); ranges = xs.each_slice(2).map { |r, c| [flatten([r]), c] }
-        if xs.length.odd?
-          ErrorValue.new(code: :value)
-        else
-          average(vals.each_index.filter_map { |i| vals[i] if ranges.all? { |r, c| r[i] && criterion_match?(r[i], c) } }.map { |x| number_or_zero(x) })
+      %w[RANK.EQ RANK.AVG].each do |name|
+        register(registry, name, 2..3) do |number, array, order = 0|
+          target = number!(number); numbers = numeric_values([array])
+          ties = numbers.count(target)
+          next ErrorValue.new(code: :na) if ties.zero?
+
+          rank = 1 + numbers.count { |value| truthy?(order) ? value < target : value > target }
+          name == "RANK.AVG" ? rank + (ties - 1) / 2.0 : rank
         end
+      end
+      register(registry, "PERCENTILE.INC", 2) { |array, k| percentile(numeric_values([array]), number!(k), inclusive: true) }
+      register(registry, "PERCENTILE.EXC", 2) { |array, k| percentile(numeric_values([array]), number!(k), inclusive: false) }
+      register(registry, "QUARTILE.INC", 2) { |array, quarter| percentile(numeric_values([array]), integer!(quarter) / 4.0, inclusive: true) }
+      register(registry, "QUARTILE.EXC", 2) { |array, quarter| percentile(numeric_values([array]), integer!(quarter) / 4.0, inclusive: false) }
+      register(registry, "GEOMEAN", 1..255) do |*xs|
+        values = numeric_values(xs)
+        raise RangeError if values.empty? || !values.all?(&:positive?)
+
+        Math.exp(values.sum { |value| Math.log(value) } / values.length)
+      end
+      register(registry, "CORREL", 2) do |a, b|
+        xx, yy, xy, = deviations(a, b)
+        divide(xy, Math.sqrt(xx * yy))
+      end
+      register(registry, "SLOPE", 2) do |ys, xs|
+        xx, _, xy, = deviations(xs, ys)
+        divide(xy, xx)
+      end
+      register(registry, "INTERCEPT", 2) do |ys, xs|
+        xx, _, xy, x_mean, y_mean = deviations(xs, ys)
+        y_mean - divide(xy, xx) * x_mean
+      end
+      { "STDEV" => "STDEV.S", "STDEVP" => "STDEV.P", "VAR" => "VAR.S", "VARP" => "VAR.P", "MODE" => "MODE.SNGL",
+        "RANK" => "RANK.EQ", "PERCENTILE" => "PERCENTILE.INC", "QUARTILE" => "QUARTILE.INC" }.each do |legacy, current|
+        register(registry, legacy, registry[current].arity, &registry[current].implementation)
       end
     end
 
     def register_logic_and_text(registry)
       register(registry, "TRUE", 0) { true }
       register(registry, "FALSE", 0) { false }
-      register(registry, "AND", 1..255) { |*xs| flatten(xs).all? { |x| truthy?(x) } }
-      register(registry, "OR", 1..255) { |*xs| flatten(xs).any? { |x| truthy?(x) } }
-      register(registry, "XOR", 1..255) { |*xs| flatten(xs).count { |x| truthy?(x) }.odd? }
+      register(registry, "AND", 1..255) { |*xs| logicals(xs).all? }
+      register(registry, "OR", 1..255) { |*xs| logicals(xs).any? }
+      register(registry, "XOR", 1..255) { |*xs| logicals(xs).count(true).odd? }
       register(registry, "NOT", 1) { |x| !truthy?(x) }
       register(registry, "IF", 2..3) { |test, yes, no = false| truthy?(test) ? yes : no }
       register(registry, "IFERROR", 2) { |x, fallback| x.is_a?(ErrorValue) ? fallback : x }
@@ -255,47 +319,66 @@ module Furud
         pair ? pair[1] : ErrorValue.new(code: :na)
       end
       register(registry, "SWITCH", 3..255) do |value, *xs|
-        pairs = xs[0...-1].each_slice(2).to_a
-        (pairs.find { |match, _| compare(value, match).zero? }&.last) || (xs.length.odd? ? xs.last : ErrorValue.new(code: :na))
+        match = xs.each_slice(2).find { |pair| pair.length == 2 && compare(value, pair.first).zero? }
+        match ? match.last : xs.length.odd? ? xs.last : ErrorValue.new(code: :na)
       end
-      register(registry, "CONCAT", 1..255) { |*xs| flatten(xs).map { |x| text(x) }.join }
-      register(registry, "CONCATENATE", 1..255) { |*xs| xs.map { |x| text(x) }.join }
+      register(registry, "CONCAT", 1..255) { |*xs| joined(flatten(xs).map { |x| text(x) }.join) }
+      register(registry, "CONCATENATE", 1..255) { |*xs| joined(xs.map { |x| text(x) }.join) }
       register(registry, "TEXTJOIN", 3..255) do |delimiter, ignore_empty, *xs|
-        flatten(xs).reject { |x| truthy?(ignore_empty) && (x.nil? || x == "") }.map { |x| text(x) }.join(text(delimiter))
+        skip_empty = truthy?(ignore_empty)
+        joined(flatten(xs).map { |x| text(x) }.reject { |x| skip_empty && x.empty? }.join(text(delimiter)))
       end
       register(registry, "EXACT", 2) { |a, b| text(a) == text(b) }
-      register(registry, "LEFT", 1..2) { |s, n = 1| text(s)[0, integer!(n)] || "" }
-      register(registry, "RIGHT", 1..2) { |s, n = 1| text(s)[-integer!(n), integer!(n)] || "" }
-      register(registry, "MID", 3) { |s, start, count| text(s)[[integer!(start) - 1, 0].max, integer!(count)] || "" }
+      register(registry, "LEFT", 1..2) { |s, n = 1| text(s)[0, count!(n)] }
+      register(registry, "RIGHT", 1..2) { |s, n = 1| text(s).then { |value| value[[value.length - count!(n), 0].max..] } }
+      register(registry, "MID", 3) { |s, start, count| text(s)[position!(start, :value), count!(count)] || "" }
       register(registry, "LEN", 1) { |s| text(s).length }
       register(registry, "LOWER", 1) { |s| text(s).downcase }
       register(registry, "UPPER", 1) { |s| text(s).upcase }
-      register(registry, "PROPER", 1) { |s| text(s).downcase.gsub(/\b[a-z]/) { |c| c.upcase } }
-      register(registry, "TRIM", 1) { |s| text(s).strip.gsub(/[ \t]+/, " ") }
+      register(registry, "PROPER", 1) { |s| text(s).gsub(/\p{L}+/, &:capitalize) }
+      register(registry, "TRIM", 1) { |s| text(s).gsub(/ +/, " ").delete_prefix(" ").delete_suffix(" ") }
       register(registry, "CLEAN", 1) { |s| text(s).delete("\x00-\x1F") }
-      register(registry, "REPT", 2) { |s, n| text(s) * [[integer!(n), 0].max, 32_767].min }
-      register(registry, "FIND", 2..3) { |find, within, start = 1| (text(within).index(text(find), [integer!(start) - 1, 0].max) || ErrorValue.new(code: :value)).then { |i| i.is_a?(Integer) ? i + 1 : i } }
-      register(registry, "SEARCH", 2..3) do |find, within, start = 1|
-        offset = [integer!(start) - 1, 0].max
-        source = wildcard_regex(text(find)).source[2...-2]
-        match = /#{source}/i.match(text(within), offset)
-        match ? match.begin(0) + 1 : ErrorValue.new(code: :value)
+      register(registry, "REPT", 2) do |s, n|
+        value = text(s); times = count!(n)
+        raise ArgumentError, "text is too long" if value.length * times > MAX_TEXT
+
+        value * times
       end
-      register(registry, "REPLACE", 4) { |old, start, count, new_text| text(old).dup.tap { |s| s[integer!(start) - 1, integer!(count)] = text(new_text) } }
+      register(registry, "FIND", 2..3) { |find, within, start = 1| (text(within).index(text(find), position!(start, :value)) || raise(ArgumentError, "not found")) + 1 }
+      register(registry, "SEARCH", 2..3) do |find, within, start = 1|
+        (text(within).index(/#{wildcard_source(text(find))}/im, position!(start, :value)) || raise(ArgumentError, "not found")) + 1
+      end
+      register(registry, "REPLACE", 4) do |old, start, count, new_text|
+        value = text(old); offset = position!(start, :value)
+        joined("#{value[0, offset]}#{text(new_text)}#{value[(offset + count!(count))..]}")
+      end
       register(registry, "SUBSTITUTE", 3..4) do |old, find, replacement, instance = nil|
         s = text(old); from = text(find); to = text(replacement)
-        if instance
-          count = 0
-          s.gsub(Regexp.new(Regexp.escape(from))) { |match| count += 1; count == integer!(instance) ? to : match }
-        else
-          s.gsub(from, to)
+        wanted = position!(instance, :value) + 1 if instance
+        next s if from.empty?
+
+        count = 0
+        joined(s.gsub(from) { |match| count += 1; wanted.nil? || count == wanted ? to : match })
+      end
+      %w[TEXTBEFORE TEXTAFTER].each do |name|
+        register(registry, name, 2..6) do |s, delimiter, instance = 1, ignore_case = 0, match_end = 0, missing = ErrorValue.new(code: :na)|
+          value = text(s); pattern = Regexp.new(Regexp.escape(text(delimiter)), truthy?(ignore_case) ? Regexp::IGNORECASE : 0)
+          nth = integer!(instance)
+          raise ArgumentError, "instance must not be zero" if nth.zero?
+
+          spans = []
+          value.scan(pattern) { spans << Regexp.last_match.offset(0) }
+          spans = nth.positive? ? [*spans, [value.length] * 2] : [[0, 0], *spans] if truthy?(match_end)
+          span = nth.positive? ? spans[nth - 1] : spans[nth]
+          span ? (name == "TEXTBEFORE" ? value[0, span.first] : value[span.last..]) : missing
         end
       end
+      register(registry, "T", 1) { |x| x.is_a?(String) ? x : "" }
       register(registry, "TEXT", 2) { |x, pattern| Format.apply(x, Format.parse(text(pattern))).first }
-      register(registry, "VALUE", 1) { |s| number!(text(s).delete(",")) }
-      register(registry, "CHAR", 1) { |x| integer!(x).clamp(1, 255).chr(Encoding::ISO_8859_1).encode(Encoding::UTF_8) }
+      register(registry, "VALUE", 1) { |s| number!(s) }
+      register(registry, "CHAR", 1) { |x| integer!(x).between?(1, 255) ? integer!(x).chr(Encoding::UTF_8) : ErrorValue.new(code: :value) }
       register(registry, "CODE", 1) { |x| text(x).ord }
-      register(registry, "UNICHAR", 1) { |x| [integer!(x)].pack("U") }
+      register(registry, "UNICHAR", 1) { |x| integer!(x).positive? ? integer!(x).chr(Encoding::UTF_8) : ErrorValue.new(code: :value) }
       register(registry, "UNICODE", 1) { |x| text(x).ord }
     end
 
@@ -306,49 +389,47 @@ module Furud
         normalized_year, normalized_month = month_index.divmod(12)
         Date.new(normalized_year, normalized_month + 1, 1) + integer!(day) - 1
       end
-      register(registry, "DATEVALUE", 1) { |s| date_serial(Date.parse(text(s))) }
+      register(registry, "DATEVALUE", 1) { |s| (date_text(text(s)) || date_serial(Date.parse(text(s)))).floor }
       register(registry, "DAY", 1) { |x| date_value(x).day }
       register(registry, "MONTH", 1) { |x| date_value(x).month }
       register(registry, "YEAR", 1) { |x| date_value(x).year }
       register(registry, "DAYS", 2) { |end_date, start_date| (date_value(end_date) - date_value(start_date)).to_i }
-      register(registry, "DAYS360", 2..3) do |start_date, end_date, method = false|
-        a = date_value(start_date); b = date_value(end_date)
-        d1 = truthy?(method) ? [a.day, 30].min : (a.day == 31 ? 30 : a.day)
-        d2 = truthy?(method) ? [b.day, 30].min : (b.day == 31 && d1 == 30 ? 30 : b.day)
-        (b.year - a.year) * 360 + (b.month - a.month) * 30 + d2 - d1
-      end
+      register(registry, "DAYS360", 2..3) { |start_date, end_date, european = false| days360(date_value(start_date), date_value(end_date), truthy?(european)) }
+      register(registry, "DATEDIF", 3) { |start_date, end_date, unit| date_difference(date_value(start_date), date_value(end_date), text(unit).upcase) }
       register(registry, "EDATE", 2) { |d, months| date_value(d) >> integer!(months) }
       register(registry, "EOMONTH", 2) do |d, months|
         target = date_value(d) >> integer!(months)
         target.next_month - target.next_month.day
       end
-      register(registry, "HOUR", 1) { |x| (serial_fraction(x) * 24).floor }
-      register(registry, "MINUTE", 1) { |x| (serial_fraction(x) * 1440).floor % 60 }
-      register(registry, "SECOND", 1) { |x| (serial_fraction(x) * 86_400).floor % 60 }
+      register(registry, "HOUR", 1) { |x| day_seconds(x) / 3600 }
+      register(registry, "MINUTE", 1) { |x| day_seconds(x) / 60 % 60 }
+      register(registry, "SECOND", 1) { |x| day_seconds(x) % 60 }
       register(registry, "TIME", 3) { |h, m, s| ((integer!(h) * 3600 + integer!(m) * 60 + integer!(s)) % 86_400) / 86_400.0 }
       register(registry, "TIMEVALUE", 1) { |s| t = Time.parse(text(s)); (t.hour * 3600 + t.min * 60 + t.sec) / 86_400.0 }
       register(registry, "TODAY", 0, volatile: true) { Date.today }
       register(registry, "NOW", 0, volatile: true) { Time.now }
       register(registry, "WEEKDAY", 1..2) { |d, type = 1| weekday(date_value(d), integer!(type)) }
       register(registry, "WEEKNUM", 1..2) do |d, type = 1|
-        week_start = case integer!(type)
-        when 1 then 0
-        when 2 then 1
-        else next ErrorValue.new(code: :num)
-        end
+        next date_value(d).cweek if integer!(type) == 21
+
+        week_start = { 1 => 0, 2 => 1, 11 => 1, 12 => 2, 13 => 3, 14 => 4, 15 => 5, 16 => 6, 17 => 0 }[integer!(type)]
+        next ErrorValue.new(code: :num) unless week_start
+
         week_number(date_value(d), week_start)
       end
       register(registry, "ISOWEEKNUM", 1) { |d| date_value(d).cweek }
       register(registry, "NETWORKDAYS", 2..3) do |start, finish, holidays = []|
-        holidays = flatten([holidays]).map { |d| date_value(d) }.to_set
+        holidays = flatten([holidays]).compact.to_set { |d| date_value(d) }
         a = date_value(start); b = date_value(finish); sign = a <= b ? 1 : -1
         (([a, b].min)..([a, b].max)).count { |d| ![0, 6].include?(d.wday) && !holidays.include?(d) } * sign
       end
       register(registry, "WORKDAY", 2..3) do |start, days, holidays = []|
-        holidays = flatten([holidays]).map { |d| date_value(d) }.to_set
+        holidays = flatten([holidays]).compact.to_set { |d| date_value(d) }
         date = date_value(start); remaining = integer!(days).abs; direction = integer!(days).negative? ? -1 : 1
         while remaining.positive?
           date += direction
+          raise RangeError if date.year > 9999 || date < EPOCH
+
           remaining -= 1 unless [0, 6].include?(date.wday) || holidays.include?(date)
         end
         date
@@ -358,52 +439,54 @@ module Furud
 
     def register_lookup_and_info(registry)
       register(registry, "CHOOSE", 2..255) { |index, *values| values.fetch(integer!(index) - 1) { ErrorValue.new(code: :value) } }
-      register(registry, "INDEX", 2..4) do |array, row, column = 1, _area = 1|
-        values = matrix(array); values.fetch(integer!(row) - 1) { [] }.fetch(integer!(column) - 1, ErrorValue.new(code: :ref))
+      register(registry, "INDEX", 2..4) do |array, row, *rest|
+        rows = row_matrix(array); row = integer!(row)
+        column = rest.empty? ? 1 : integer!(rest.first)
+        row, column = 1, row if rest.empty? && rows.length == 1
+        next ErrorValue.new(code: :value) if row.negative? || column.negative?
+        next ErrorValue.new(code: :ref) if row > rows.length || column > rows.first.length
+
+        rows = [rows[row - 1]] if row.positive?
+        rows = rows.map { |cells| [cells[column - 1]] } if column.positive?
+        rows.length == 1 && rows.first.length == 1 ? rows.first.first : ArrayValue.new(rows: rows)
       end
-      register(registry, "MATCH", 2..3) do |lookup, array, match_type = 0|
-        values = flatten([array]); index = if integer!(match_type).zero?
-          values.index { |value| compare(value, lookup).zero? }
-        else
-          candidates = values.each_with_index.select { |value, _| integer!(match_type).positive? ? compare(value, lookup) <= 0 : compare(value, lookup) >= 0 }
-          candidates.last&.last
-        end
+      register(registry, "MATCH", 2..3) do |lookup, array, match_type = 1|
+        values = flatten([array]); type = number!(match_type)
+        index = type.zero? ? values.index(&equality(lookup)) : values.rindex(&ordering(lookup, type.positive? ? -1 : 1))
         index ? index + 1 : ErrorValue.new(code: :na)
       end
-      register(registry, "VLOOKUP", 3..4) { |lookup, table, column, approximate = false| lookup_table(lookup, table, integer!(column), vertical: true, approximate: truthy?(approximate)) }
-      register(registry, "HLOOKUP", 3..4) { |lookup, table, row, approximate = false| lookup_table(lookup, table, integer!(row), vertical: false, approximate: truthy?(approximate)) }
-      register(registry, "XLOOKUP", 3..6) do |lookup, lookups, results, not_found = ErrorValue.new(code: :na), match_mode = 0, search_mode = 1|
-        lookup_rows = row_matrix(lookups); result_rows = row_matrix(results)
-        rectangular = ->(rows) { !rows.empty? && rows.all? { |row| row.is_a?(Array) && row.length == rows.first.length } }
-        vector = rectangular.call(lookup_rows) && !lookup_rows.first.empty? &&
-          (lookup_rows.length == 1 || lookup_rows.all? { |row| row.length == 1 })
-        if !vector || !rectangular.call(result_rows) || result_rows.first.empty?
-          ErrorValue.new(code: :value)
-        elsif number!(match_mode) != 0 || number!(search_mode) != 1
-          ErrorValue.new(code: :value)
-        else
-          horizontal = lookup_rows.length == 1
-          lookup_values = horizontal ? lookup_rows.first : lookup_rows.map(&:first)
-          result_shape_matches = horizontal ? result_rows.all? { |row| row.length == lookup_values.length } : result_rows.length == lookup_values.length
-          next ErrorValue.new(code: :value) unless result_shape_matches
-
-          index = lookup_values.index { |value| compare(value, lookup).zero? }
-          if index
-            if horizontal
-              values = result_rows.map { |row| row[index] }
-              values.length == 1 ? values.first : ArrayValue.new(rows: values.map { |value| [value] })
-            else
-              values = result_rows[index]
-              values.length == 1 ? values.first : ArrayValue.new(rows: [values])
-            end
-          else
-            not_found
-          end
-        end
+      register(registry, "XMATCH", 2..4) do |lookup, array, match_mode = 0, search_mode = 1|
+        index = search_index(flatten([array]), lookup, number!(match_mode), number!(search_mode))
+        index ? index + 1 : ErrorValue.new(code: :na)
       end
-      register(registry, "LOOKUP", 2..3) do |lookup, vector, result = vector|
-        v = flatten([vector]); r = flatten([result]); i = v.rindex { |x| compare(x, lookup) <= 0 }
-        i ? r[i] : ErrorValue.new(code: :na)
+      register(registry, "VLOOKUP", 3..4) { |lookup, table, column, approximate = true| lookup_table(lookup, row_matrix(table), integer!(column), truthy?(approximate)) }
+      register(registry, "HLOOKUP", 3..4) { |lookup, table, row, approximate = true| lookup_table(lookup, row_matrix(table).transpose, integer!(row), truthy?(approximate)) }
+      register(registry, "XLOOKUP", 3..6) do |lookup, lookups, results, not_found = nil, match_mode = 0, search_mode = 1|
+        error = [lookup, lookups, results, match_mode, search_mode].find { |value| value.is_a?(ErrorValue) }
+        next error if error
+
+        lookup_rows = row_matrix(lookups); result_rows = row_matrix(results)
+        horizontal = lookup_rows.length == 1
+        next ErrorValue.new(code: :value) unless horizontal || lookup_rows.first.length == 1
+
+        result_rows = result_rows.transpose if horizontal
+        values = lookup_rows.flatten(1)
+        next ErrorValue.new(code: :value) unless result_rows.length == values.length
+
+        index = search_index(values, lookup, number!(match_mode), number!(search_mode))
+        next not_found.nil? ? ErrorValue.new(code: :na) : not_found unless index
+
+        found = result_rows[index]
+        next found.first if found.length == 1
+
+        ArrayValue.new(rows: horizontal ? found.map { |value| [value] } : [found])
+      end
+      register(registry, "LOOKUP", 2..3) do |lookup, vector, result = nil|
+        rows = row_matrix(vector)
+        rows = rows.transpose if rows.first.length > rows.length
+        results = result.nil? ? rows.map(&:last) : flatten([result])
+        index = rows.map(&:first).rindex(&ordering(lookup, -1))
+        index ? results[index] : ErrorValue.new(code: :na)
       end
       register(registry, "ADDRESS", 2..5) do |row, column, abs = 1, a1 = true, sheet = nil|
         r = integer!(row); c = integer!(column); mode = integer!(abs)
@@ -421,10 +504,10 @@ module Furud
           sheet.nil? ? cell : "#{Formula.render_sheet(text(sheet))}!#{cell}"
         end
       end
-      register(registry, "ROW", 0..1) { |ref = nil| ref.is_a?(Reference) ? ref.row : 1 }
-      register(registry, "COLUMN", 0..1) { |ref = nil| ref.is_a?(Reference) ? ref.column : 1 }
-      register(registry, "ROWS", 1) { |x| matrix(x).length }
-      register(registry, "COLUMNS", 1) { |x| matrix(x).first&.length || 0 }
+      register(registry, "ROW", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.top, ref.bottom).then { |rows| ArrayValue.new(rows: rows) } : ref.is_a?(Reference) ? ref.row : 1 }
+      register(registry, "COLUMN", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.left, ref.right).then { |rows| ArrayValue.new(rows: rows.transpose) } : ref.is_a?(Reference) ? ref.column : 1 }
+      register(registry, "ROWS", 1) { |x| x.is_a?(Area) ? x.bottom - x.top + 1 : matrix(x).length }
+      register(registry, "COLUMNS", 1) { |x| x.is_a?(Area) ? x.right - x.left + 1 : matrix(x).first&.length || 0 }
       register(registry, "AREAS", 1) { |x| x.is_a?(ArrayValue) ? 1 : ErrorValue.new(code: :value) }
       register(registry, "ISBLANK", 1) { |x| x.nil? }
       register(registry, "ISERR", 1) { |x| x.is_a?(ErrorValue) && x.code != :na }
@@ -439,7 +522,7 @@ module Furud
       register(registry, "ISFORMULA", 1) { |_x| false }
       register(registry, "N", 1) { |x| x == true ? 1 : x == false || x.nil? || x.is_a?(String) ? 0 : x.is_a?(ErrorValue) ? x : number!(x) }
       register(registry, "NA", 0) { ErrorValue.new(code: :na) }
-      register(registry, "TYPE", 1) { |x| x.is_a?(Numeric) ? 1 : x.is_a?(String) ? 2 : x == true || x == false ? 4 : x.is_a?(ErrorValue) ? 16 : 64 }
+      register(registry, "TYPE", 1) { |x| x.nil? || numeric?(x) ? 1 : x.is_a?(String) ? 2 : x == true || x == false ? 4 : x.is_a?(ErrorValue) ? 16 : 64 }
       register(registry, "ERROR.TYPE", 1) do |x|
         if x.is_a?(ErrorValue)
           { div0: 2, value: 3, ref: 4, name: 5, num: 6, na: 7, spill: 9, calc: 14 }.fetch(x.code, 1)
@@ -494,16 +577,41 @@ module Furud
       register(registry, "TRANSPOSE", 1) { |x| ArrayValue.new(rows: matrix(x).transpose) }
       register(registry, "SEQUENCE", 1..4) do |rows, columns = 1, start = 1, step = 1|
         r = integer!(rows); c = integer!(columns)
-        raise RangeError if r <= 0 || c <= 0 || r * c > 1_000_000
+        raise RangeError if r <= 0 || c <= 0 || r * c > MAX_CELLS
         ArrayValue.new(rows: Array.new(r) { |i| Array.new(c) { |j| number!(start) + (i * c + j) * number!(step) } })
       end
       register(registry, "SORT", 1..4) do |x, index = 1, order = 1, by_column = false|
         rows = matrix(x)
         columns = truthy?(by_column)
         items = columns ? rows.transpose : rows
-        sorted = items.sort_by { |item| item[integer!(index) - 1] }
-        sorted.reverse! if integer!(order).negative?
+        sorted = sort_items(items, [[items.map { |item| item.fetch(position!(index, :value)) }, order]])
         ArrayValue.new(rows: columns ? sorted.transpose : sorted)
+      end
+      register(registry, "SORTBY", 2..255) do |x, *keys|
+        rows = matrix(x)
+        columns = matrix(keys.first).length == 1 && rows.length > 1 || rows.length == 1
+        items = columns ? rows.transpose : rows
+        sorted = sort_items(items, keys.each_slice(2).map { |by, order = 1| [flatten([by]), order] })
+        ArrayValue.new(rows: columns ? sorted.transpose : sorted)
+      end
+      %w[TAKE DROP].each do |name|
+        register(registry, name, 2..3) do |x, rows, columns = nil|
+          kept = slice_items(matrix(x), rows, name)
+          kept = slice_items(kept.transpose, columns, name).transpose unless kept.empty?
+          kept.empty? ? ErrorValue.new(code: :calc) : ArrayValue.new(rows: kept)
+        end
+      end
+      %w[VSTACK HSTACK].each do |name|
+        register(registry, name, 1..255) do |*xs|
+          stacks = xs.map { |x| name == "HSTACK" ? row_matrix(x).transpose : row_matrix(x) }
+          raise ArgumentError, "array must not be empty" if stacks.any?(&:empty?)
+
+          width = stacks.map { |rows| rows.first.length }.max
+          raise RangeError, "array is too large" if stacks.sum(&:length) * width > MAX_CELLS
+
+          rows = stacks.flatten(1).map { |row| row + [ErrorValue.new(code: :na)] * (width - row.length) }
+          ArrayValue.new(rows: name == "HSTACK" ? rows.transpose : rows)
+        end
       end
       unique = lambda do |array, by_col = false, exactly_once = false|
         rows = matrix(array)
@@ -518,9 +626,8 @@ module Furud
           columns = by_col == true || by_col == 1
           only_once = exactly_once == true || exactly_once == 1
           items = columns ? rows.transpose : rows
-          counts = items.tally
-          unique = items.uniq
-          unique.select! { |item| counts.fetch(item) == 1 } if only_once
+          groups = items.group_by { |item| item.map { |cell| unique_key(cell) } }.values
+          unique = groups.reject { |group| only_once && group.length > 1 }.map(&:first)
           unique.empty? ? ErrorValue.new(code: :calc) : ArrayValue.new(rows: columns ? unique.transpose : unique)
         end
       end
@@ -529,35 +636,43 @@ module Furud
 
     def register_finance(registry)
       register(registry, "FV", 3..5) do |rate, periods, payment, present = 0, timing = 0|
-        r = number!(rate); n = number!(periods); pmt = number!(payment); pv = number!(present); type = number!(timing)
-        r.zero? ? -(pv + pmt * n) : -(pv * (1 + r)**n + pmt * (1 + r * type) * ((1 + r)**n - 1) / r)
+        future_value(float!(rate), float!(periods), float!(payment), float!(present), float!(timing))
       end
       register(registry, "PV", 3..5) do |rate, periods, payment, future = 0, timing = 0|
-        r = number!(rate); n = number!(periods); pmt = number!(payment); fv = number!(future); type = number!(timing)
+        r = float!(rate); n = float!(periods); pmt = float!(payment); fv = float!(future); type = float!(timing)
         r.zero? ? -fv - pmt * n : -(fv + pmt * (1 + r * type) * ((1 + r)**n - 1) / r) / (1 + r)**n
       end
       register(registry, "PMT", 3..5) do |rate, periods, present, future = 0, timing = 0|
-        r = number!(rate); n = number!(periods); pv = number!(present); fv = number!(future); type = number!(timing)
-        r.zero? ? -(pv + fv) / n : -(r * (fv + pv * (1 + r)**n)) / ((1 + r * type) * ((1 + r)**n - 1))
+        payment_amount(float!(rate), float!(periods), float!(present), float!(future), float!(timing))
+      end
+      %w[IPMT PPMT].each do |name|
+        register(registry, name, 4..6) do |rate, period, periods, present, future = 0, timing = 0|
+          r = float!(rate); per = float!(period); n = float!(periods); pv = float!(present); type = float!(timing)
+          raise RangeError unless per.between?(1, n)
+
+          pmt = payment_amount(r, n, pv, float!(future), type)
+          interest = type.zero? ? future_value(r, per - 1, pmt, pv, type) * r : per == 1 ? 0.0 : future_value(r, per - 1, pmt, pv, type) * r / (1 + r)
+          name == "IPMT" ? interest : pmt - interest
+        end
       end
       register(registry, "NPER", 3..5) do |rate, payment, present, future = 0, timing = 0|
-        r = number!(rate); pmt = number!(payment); pv = number!(present); fv = number!(future); type = number!(timing)
-        r.zero? ? -(pv + fv) / pmt : Math.log((pmt * (1 + r * type) - fv * r) / (pv * r + pmt * (1 + r * type))) / Math.log(1 + r)
+        r = float!(rate); pmt = float!(payment); pv = float!(present); fv = float!(future); type = float!(timing)
+        r.zero? ? -divide(pv + fv, pmt) : Math.log((pmt * (1 + r * type) - fv * r) / (pv * r + pmt * (1 + r * type))) / Math.log(1 + r)
       end
       register(registry, "NPV", 2..255) do |rate, *values|
-        r = number!(rate); numeric_values(values).each_with_index.sum { |value, i| value / ((1 + r)**(i + 1)) }
+        r = float!(rate); numeric_values(values).each_with_index.sum { |value, i| value / ((1 + r)**(i + 1)) }
       end
       register(registry, "IRR", 1..2) do |*args|
-        irr(numeric_values([args.fetch(0)]), number!(args.fetch(1, 0.1)))
+        irr(numeric_values([args.fetch(0)]), float!(args.fetch(1, 0.1)))
       end
-      register(registry, "MIRR", 3) { |values, finance, reinvestment| mirr(numeric_values([values]), number!(finance), number!(reinvestment)) }
-      register(registry, "RATE", 3..6) { |periods, payment, present, future = 0, timing = 0, guess = 0.1| rate(number!(periods), number!(payment), number!(present), number!(future), number!(timing), number!(guess)) }
-      register(registry, "SLN", 3) { |cost, salvage, life| (number!(cost) - number!(salvage)) / number!(life) }
-      register(registry, "SYD", 4) { |cost, salvage, life, period| 2 * (number!(cost) - number!(salvage)) * (number!(life) - number!(period) + 1) / (number!(life) * (number!(life) + 1)) }
-      register(registry, "DDB", 4..5) { |cost, salvage, life, period, factor = 2| ddb(number!(cost), number!(salvage), number!(life), number!(period), number!(factor)) }
-      register(registry, "DB", 4..5) { |cost, salvage, life, period, month = 12| db(number!(cost), number!(salvage), number!(life), integer!(period), integer!(month)) }
-      register(registry, "EFFECT", 2) { |nominal, periods| (1 + number!(nominal) / integer!(periods))**integer!(periods) - 1 }
-      register(registry, "NOMINAL", 2) { |effective, periods| integer!(periods) * ((1 + number!(effective))**(1 / integer!(periods)) - 1) }
+      register(registry, "MIRR", 3) { |values, finance, reinvestment| mirr(numeric_values([values]), float!(finance), float!(reinvestment)) }
+      register(registry, "RATE", 3..6) { |periods, payment, present, future = 0, timing = 0, guess = 0.1| rate(float!(periods), float!(payment), float!(present), float!(future), float!(timing), float!(guess)) }
+      register(registry, "SLN", 3) { |cost, salvage, life| divide(float!(cost) - float!(salvage), float!(life)) }
+      register(registry, "SYD", 4) { |cost, salvage, life, period| 2 * (float!(cost) - float!(salvage)) * (float!(life) - float!(period) + 1) / (float!(life) * (float!(life) + 1)) }
+      register(registry, "DDB", 4..5) { |cost, salvage, life, period, factor = 2| ddb(float!(cost), float!(salvage), float!(life), float!(period), float!(factor)) }
+      register(registry, "DB", 4..5) { |cost, salvage, life, period, month = 12| db(float!(cost), float!(salvage), float!(life), integer!(period), integer!(month)) }
+      register(registry, "EFFECT", 2) { |nominal, periods| (1 + float!(nominal) / integer!(periods))**integer!(periods) - 1 }
+      register(registry, "NOMINAL", 2) { |effective, periods| integer!(periods) * ((1 + float!(effective))**(1.0 / integer!(periods)) - 1) }
     end
 
     def register(registry, name, arity, volatile: false, &block)
@@ -574,43 +689,155 @@ module Furud
       end
     end
 
+    # Text and logicals count as numbers only when passed directly, never inside an array.
     def numeric_values(values)
-      flatten(values).filter_map do |value|
-        case value
-        when Numeric then value
-        when Date then date_serial(value)
-        when Time then date_serial(value.to_date) + serial_fraction(value)
-        when true then 1
-        when false, nil, String, ErrorValue then nil
-        else nil
+      values.each_with_object([]) do |value, numbers|
+        if array?(value)
+          flatten([value]).each { |cell| numbers << number!(cell) if numeric?(cell) }
+        elsif !value.nil?
+          numbers << number!(value)
         end
       end
     end
 
-    def number!(value)
-      return value if value.is_a?(Numeric)
-      return 1 if value == true
-      return 0 if value == false || value.nil?
-      return date_serial(value) if value.is_a?(Date)
-      return Float(value) if value.is_a?(String) && value.strip.match?(/\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?\z/i)
+    def logicals(values)
+      cells = values.flat_map { |value| array?(value) ? flatten([value]).select { |cell| cell == true || cell == false || numeric?(cell) } : value.nil? ? [] : [value] }
+      raise ArgumentError, "no logical values" if cells.empty?
 
-      raise ArgumentError, "not numeric"
+      cells.map { |cell| truthy?(cell) }
+    end
+
+    def number!(value)
+      case value
+      when Numeric then value
+      when true then 1
+      when false, nil then 0
+      when DateTime then date_serial(value) + value.day_fraction.to_f
+      when Date then date_serial(value)
+      when Time then date_serial(value) + serial_fraction(value)
+      when String then numeric_text(value) || raise(ArgumentError, "not numeric")
+      else raise TypeError, "not numeric"
+      end
+    end
+
+    NUMBER_TEXT = /\A[+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?(%?)\z/i
+    TIME_TEXT = /(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s*([AP])M)?/i
+    DATE_TEXT = %r{\A(?:(?<year>\d{4})(?<sep>[-/])(?<month>\d{1,2})\k<sep>(?<day>\d{1,2})|(?<month>\d{1,2})/(?<day>\d{1,2})/(?<year>\d{4}))(?:(?:T|\s+)(?<time>\d.*))?\z}
+
+    def numeric_text(text)
+      text = text.strip
+      if (match = NUMBER_TEXT.match(text))
+        number = text.delete(",").to_f
+        return match[1].empty? ? number : number / 100
+      end
+
+      date_text(text) || time_text(text)
+    end
+
+    def date_text(text)
+      match = DATE_TEXT.match(text.strip) or return
+      date = [match[:year], match[:month], match[:day]].map(&:to_i)
+      return unless Date.valid_date?(*date)
+
+      fraction = match[:time] ? time_text(match[:time]) : 0
+      date_serial(Date.new(*date)) + fraction if fraction
+    end
+
+    def time_text(text)
+      match = /\A#{TIME_TEXT}\z/.match(text) or return
+      hour, minute, second = match[1].to_i, match[2].to_i, match[3].to_f
+      hour = hour % 12 + (match[4].casecmp?("P") ? 12 : 0) if match[4]
+      (hour * 3600 + minute * 60 + second) / 86_400.0 if minute < 60 && second < 60
     end
 
     def integer!(value) = number!(value).to_i
+    def float!(value) = number!(value).to_f
+
+    def position!(value, error = :num)
+      integer = integer!(value)
+      raise error == :num ? RangeError : ArgumentError, "position must be positive" unless integer.positive?
+
+      integer - 1
+    end
+
+    def count!(value)
+      integer!(value).tap { |count| raise ArgumentError, "count must not be negative" if count.negative? }
+    end
+
+    def array?(value) = value.is_a?(ArrayValue) || value.is_a?(Array)
     def numeric?(value) = value.is_a?(Numeric) || value.is_a?(Date) || value.is_a?(Time)
-    def number_or_zero(value) = value.nil? ? 0 : (value.is_a?(ErrorValue) ? 0 : number!(value))
-    def text(value) = value.nil? ? "" : value == true ? "TRUE" : value == false ? "FALSE" : value.to_s
-    def truthy?(value) = !(value.nil? || value == false || value == 0 || value == "")
+    def countable?(value) = value == true || value == false || numeric?(value) || (value.is_a?(String) && !numeric_text(value).nil?)
+
+    def text(value)
+      case value
+      when String then value
+      when nil then ""
+      when true then "TRUE"
+      when false then "FALSE"
+      when Numeric then Format.general_number(value)
+      when ArrayValue then raise TypeError, "array is not text"
+      else value.to_s
+      end
+    end
+
+    def joined(text)
+      raise ArgumentError, "text is too long" if text.length > MAX_TEXT
+
+      text
+    end
+
+    def truthy?(value)
+      case value
+      when true, false then value
+      when nil then false
+      when Numeric then !value.zero?
+      when Date, Time then true
+      when String
+        return true if value.casecmp?("true")
+        return false if value.casecmp?("false")
+
+        raise ArgumentError, "not a logical value"
+      else raise TypeError, "not a logical value"
+      end
+    end
+
+    def divide(numerator, denominator)
+      raise ZeroDivisionError if denominator.zero?
+
+      numerator.to_f / denominator
+    end
+
     def average(values) = values.empty? ? ErrorValue.new(code: :div0) : values.sum.to_f / values.length
     def median(values) = values.empty? ? ErrorValue.new(code: :num) : values.sort.then { |a| a.length.odd? ? a[a.length / 2] : (a[a.length / 2 - 1] + a[a.length / 2]) / 2.0 }
 
-    def deviation(values, sample:)
+    def variance(values, sample:)
       denominator = values.length - (sample ? 1 : 0)
       return ErrorValue.new(code: sample && denominator < 1 ? :div0 : :num) unless denominator.positive?
 
       mean = values.sum.to_f / values.length
-      Math.sqrt(values.sum { |x| (x - mean)**2 } / denominator)
+      values.sum { |x| (x - mean)**2 } / denominator
+    end
+
+    # Sums of squared x, squared y and crossed deviations, then both means.
+    def deviations(xs, ys)
+      pairs = flatten([xs]).zip(flatten([ys]))
+      raise ArgumentError, "array sizes differ" unless flatten([xs]).length == flatten([ys]).length
+
+      pairs = pairs.select { |pair| pair.all? { |value| numeric?(value) } }.map { |pair| pair.map { |value| float!(value) } }
+      raise ZeroDivisionError if pairs.empty?
+
+      x_mean, y_mean = pairs.transpose.map { |values| values.sum / values.length }
+      centered = pairs.map { |x, y| [x - x_mean, y - y_mean] }
+      [centered.sum { |x, _| x * x }, centered.sum { |_, y| y * y }, centered.sum { |x, y| x * y }, x_mean, y_mean]
+    end
+
+    def percentile(values, fraction, inclusive:)
+      position = inclusive ? fraction * (values.length - 1) : fraction * (values.length + 1) - 1
+      raise RangeError if values.empty? || !position.between?(0, values.length - 1)
+
+      sorted = values.sort
+      lower = sorted[position.floor]
+      lower + (sorted[position.ceil] - lower) * (position - position.floor)
     end
 
     def factorial(value)
@@ -626,72 +853,224 @@ module Furud
     end
 
     def choose(n, k)
-      return 0 if k.negative? || k > n
-      return 0 if n.negative? || n > 10_000
+      return 1 if k.zero? && n >= -1
+      raise RangeError if k.negative? || k > n
 
       k = [k, n - k].min
+      raise RangeError if k > 10_000
+
       (1..k).reduce(1) { |value, i| value * (n - k + i) / i }
     end
 
+    # Excel works in 15 significant digits, so 4.35 is 435/100 here and not the binary value just below it.
+    def decimal(value) = value.is_a?(Integer) ? value.to_r : Rational(Kernel.format("%.15g", value))
+    def simplify(rational) = rational.denominator == 1 ? rational.to_i : rational.to_f
+
     def round_multiple(value, multiple)
-      raise ZeroDivisionError if multiple.zero?
-      (value.fdiv(multiple).round) * multiple
+      return 0 if multiple.zero?
+
+      simplify((decimal(value) / decimal(multiple)).round * decimal(multiple))
     end
 
-    def truncate_decimal(value, digits)
-      factor = 10.0**digits
-      (value * factor).truncate / factor
-    end
-
-    def round_up(value, digits)
-      factor = 10.0**digits
-      ((value * factor).abs.ceil * (value.negative? ? -1 : 1)) / factor
+    def round_toward(value, digits, direction)
+      simplify(decimal(value).public_send(direction, digits.clamp(-400, 400)).to_r)
     end
 
     def floor_ceiling(value, significance, ceiling, mode)
-      raise ZeroDivisionError if significance.zero?
-      return 0 if value.zero?
-      quotient = value.fdiv(significance)
-      if ceiling
-        (value.negative? && mode != 0 ? quotient.floor : quotient.ceil) * significance
-      else
-        (value.negative? && mode != 0 ? quotient.ceil : quotient.floor) * significance
-      end
+      return 0 if value.zero? || (ceiling && significance.zero?)
+      raise RangeError if value.positive? && significance.negative?
+
+      quotient = decimal(value) / decimal(significance)
+      upward = ceiling ^ (value.negative? && mode != 0)
+      simplify((upward ? quotient.ceil : quotient.floor) * decimal(significance))
+    end
+
+    def modulo(value, divisor)
+      raise ZeroDivisionError if divisor.zero?
+
+      value % divisor
+    end
+
+    def logarithm(value, base)
+      return Math.log10(value) if base == 10
+      return Math.log2(value) if base == 2
+
+      divide(Math.log(value), Math.log(base))
+    end
+
+    def power(base, exponent)
+      raise RangeError if base.zero? && exponent.zero?
+      raise ZeroDivisionError if base.zero? && exponent.negative?
+      return base.to_f**exponent unless base.is_a?(Integer) && exponent.is_a?(Integer) && !exponent.negative?
+      raise RangeError if (base.abs.bit_length - 1) * exponent > 1_024
+
+      base**exponent
     end
 
     def comparable_values(values)
-      flatten(values).filter_map { |x| x == true ? 1 : x == false || x.nil? || x.is_a?(String) ? 0 : (number!(x) rescue nil) }
+      flatten(values).compact.map { |x| x == true ? 1 : x == false || x.is_a?(String) ? 0 : number!(x) }
     end
 
-    def criterion_match?(value, criteria)
-      return false if value.is_a?(ErrorValue)
-      criterion = text(criteria)
-      operator, target = criterion.match(/\A(<=|>=|<>|=|<|>)(.*)\z/)&.captures || ["=", criterion]
-      if %w[< <= > >= <>].include?(operator)
-        left = value.is_a?(Numeric) ? value : text(value).downcase
-        right = target.match?(/\A[+-]?(?:\d+(?:\.\d*)?|\.\d+)\z/) ? target.to_f : target.downcase
-        comparison = left <=> right
-        return false unless comparison
-        return { "<" => comparison.negative?, "<=" => !comparison.positive?, ">" => comparison.positive?, ">=" => !comparison.negative?, "<>" => !comparison.zero? }.fetch(operator)
+    def matching_indices(values, pairs)
+      raise ArgumentError, "criteria must come in pairs" if pairs.length.odd?
+
+      shape = row_matrix(values).map(&:length)
+      pairs.each_slice(2).reduce((0...shape.sum).to_a) do |indices, (range, criteria)|
+        rows = row_matrix(range)
+        raise ArgumentError, "range shapes differ" unless rows.map(&:length) == shape
+
+        cells = rows.flatten(1); test = criterion(criteria)
+        indices.select { |index| test.call(cells[index]) }
       end
-      return value.nil? || value == "" if target == ""
-      regex = wildcard_regex(target)
-      text(value).casecmp?(target) || text(value).match?(regex)
     end
 
-    def wildcard_regex(pattern)
-      source = Regexp.escape(pattern).gsub("~\\*", "\\*").gsub("~\\?", "\\?").gsub("\\*", ".*").gsub("\\?", ".")
-      /\A#{source}\z/i
+    def summarize(values, indices)
+      cells = flatten([values])
+      chosen = indices.map { |index| cells[index] }
+      first_error(chosen) || yield(chosen.filter_map { |value| number!(value) if numeric?(value) })
     end
 
+    def criterion(criteria)
+      criteria = 0 if criteria.nil?
+      operator, target = text(criteria).match(/\A(<=|>=|<>|=|<|>)?(.*)\z/m).captures
+      number = numeric?(criteria) ? number!(criteria) : numeric_text(target)
+      test = case operator
+             when nil, "=", "<>"
+               if target.empty? then ->(value) { value.nil? || value == "" }
+               elsif number then ->(value) { number_equal?(value.is_a?(String) ? numeric_text(value) : value, number) }
+               elsif %w[TRUE FALSE].include?(target.upcase) then ->(value) { !value.is_a?(Numeric) && text(value).casecmp?(target) }
+               else equality(target)
+               end
+             else
+               expected = { "<" => [-1], "<=" => [-1, 0], ">" => [1], ">=" => [1, 0] }.fetch(operator)
+               operand = number || target
+               ->(value) { !value.nil? && kind(value) == kind(operand) && expected.include?(compare(value, operand)) }
+             end
+      return ->(value) { !value.is_a?(ErrorValue) && !test.call(value) } if operator == "<>"
+
+      ->(value) { !value.is_a?(ErrorValue) && test.call(value) }
+    end
+
+    def wildcard_source(pattern)
+      pattern.gsub(/~([*?~])|[*?]|[^*?~]+|~/) do |part|
+        case part
+        when "*" then ".*"
+        when "?" then "."
+        else Regexp.escape(Regexp.last_match(1) || part)
+        end
+      end
+    end
+
+    def number_equal?(value, number) = numeric?(value) && compare(value, number).zero?
+
+    # Lookups never match a blank cell or a cell of another type.
+    def equality(lookup, wildcard: true)
+      lookup = 0 if lookup.nil?
+      return ->(value) { number_equal?(value, lookup) } if numeric?(lookup)
+      return ->(value) { value == lookup } unless lookup.is_a?(String)
+      unless wildcard && lookup.match?(/[*?~]/)
+        # casecmp folds ASCII only but allocates nothing, which counts over a long column.
+        return ->(value) { value.is_a?(String) && value.casecmp(lookup) == 0 } if lookup.ascii_only?
+
+        return ->(value) { value.is_a?(String) && value.casecmp?(lookup) }
+      end
+
+      pattern = /\A#{wildcard_source(lookup)}\z/im
+      ->(value) { value.is_a?(String) && pattern.match?(value) }
+    end
+
+    def ordering(lookup, sign)
+      lookup = 0 if lookup.nil?
+      ->(value) { !value.nil? && kind(value) == kind(lookup) && compare(value, lookup) * sign >= 0 }
+    end
+
+    def search_index(values, lookup, match_mode, search_mode)
+      raise ArgumentError, "unknown match or search mode" unless [-1, 0, 1, 2].include?(match_mode) && [-2, -1, 1, 2].include?(search_mode)
+
+      finder = search_mode == -1 ? :rindex : :index
+      index = values.public_send(finder, &equality(lookup, wildcard: match_mode == 2))
+      return index if index || match_mode.zero? || match_mode == 2
+
+      candidates = values.select(&ordering(lookup, match_mode))
+      return if candidates.empty?
+
+      nearest = candidates.reduce { |best, value| compare(value, best) * match_mode < 0 ? value : best }
+      values.public_send(finder, &equality(nearest, wildcard: false))
+    end
+
+    def kind(value)
+      case value
+      when Numeric, Date, Time then 0
+      when String then 1
+      when true, false then 2
+      end
+    end
+
+    # Numbers sort before text and text before logicals; a blank takes the other side's type.
     def compare(left, right)
-      left = left.nil? ? 0 : left
-      right = right.nil? ? 0 : right
-      if left.is_a?(Numeric) && right.is_a?(Numeric)
-        left <=> right
-      else
-        text(left).downcase <=> text(right).downcase
+      if left.nil? || right.nil?
+        blanks = [0, "", false]
+        left = right.nil? ? 0 : blanks[kind(right) || 0] if left.nil?
+        right = blanks[kind(left) || 0] if right.nil?
       end
+      left_kind = kind(left); right_kind = kind(right)
+      raise TypeError, "cannot compare" unless left_kind && right_kind
+      return left_kind <=> right_kind if left_kind != right_kind
+
+      case left_kind
+      when 0 then compare_numbers(number!(left), number!(right))
+      when 1 then left.casecmp(right) == 0 ? 0 : left.downcase <=> right.downcase
+      else (left ? 1 : 0) <=> (right ? 1 : 0)
+      end
+    end
+
+    # 0.1+0.2 equals 0.3 in Excel, which ignores the bits past its 15 digits.
+    def compare_numbers(left, right)
+      return left <=> right if left.is_a?(Integer) && right.is_a?(Integer)
+
+      (left - right).abs < left.abs * 3.5e-15 ? 0 : left <=> right
+    end
+
+    def sort_items(items, keys)
+      keys = keys.map do |values, order|
+        raise ArgumentError, "invalid sort key" unless values.length == items.length && [1, -1].include?(integer!(order))
+
+        [values, integer!(order)]
+      end
+      items.each_index.sort do |a, b|
+        order = 0
+        keys.each do |values, direction|
+          x = values[a]; y = values[b]
+          order = x.nil? || y.nil? ? (x.nil? ? 1 : 0) <=> (y.nil? ? 1 : 0) : compare(x, y) * direction
+          break unless order.zero?
+        end
+        order.zero? ? a <=> b : order
+      end.map { |index| items[index] }
+    end
+
+    def slice_items(items, count, name)
+      return items if count.nil?
+
+      count = integer!(count)
+      if name == "TAKE"
+        count.negative? ? items.last(-count) : items.first(count)
+      else
+        count.negative? ? items.first([items.length + count, 0].max) : items.drop(count)
+      end
+    end
+
+    def unique_key(cell)
+      case cell
+      when String then cell.downcase
+      when Float then cell.to_i == cell ? cell.to_i : cell
+      else cell
+      end
+    end
+
+    def index_array(first, last)
+      raise RangeError if last - first >= MAX_CELLS
+
+      (first..last).map { |index| [index] }
     end
 
     def matrix(value)
@@ -703,25 +1082,101 @@ module Furud
       rows.empty? || !rows.first.is_a?(Array) ? [rows] : rows
     end
 
-    def lookup_table(lookup, table, index, vertical:, approximate: false)
-      rows = matrix(table)
-      return ErrorValue.new(code: :ref) unless index.positive?
-      lookup_values = vertical ? rows.map(&:first) : rows.first
-      result_values = vertical ? rows.map { |row| row[index - 1] } : (rows[index - 1] || [])
-      found = lookup_values.index { |value| compare(value, lookup).zero? }
-      found ||= lookup_values.each_index.select { |i| compare(lookup_values[i], lookup) <= 0 }.last if approximate
-      found ? result_values[found] : ErrorValue.new(code: :na)
+    def lookup_table(lookup, rows, index, approximate)
+      raise ArgumentError, "index must be positive" unless index.positive?
+      return ErrorValue.new(code: :ref) if index > rows.first.length
+
+      keys = rows.map(&:first)
+      found = keys.index(&equality(lookup, wildcard: !approximate))
+      found ||= keys.rindex(&ordering(lookup, -1)) if approximate
+      found ? rows[found][index - 1] : ErrorValue.new(code: :na)
     end
 
-    def date_serial(value) = (value.to_date - Date.new(1899, 12, 30)).to_i
-    def date_value(value) = value.is_a?(Date) ? value : Date.new(1899, 12, 30) + number!(value).to_i
+    EPOCH = Date.new(1899, 12, 30)
+    MAX_SERIAL = 2_958_465
+
+    def date_serial(value) = (value.to_date - EPOCH).to_i
+
+    def date_value(value)
+      return value.to_date if value.is_a?(Date) || value.is_a?(Time)
+
+      serial = number!(value).floor
+      raise RangeError, "date is out of range" unless serial.between?(0, MAX_SERIAL)
+
+      EPOCH + serial
+    end
+
     def serial_fraction(value) = value.is_a?(Time) ? (value.hour * 3600 + value.min * 60 + value.sec + value.nsec / 1e9) / 86_400.0 : number!(value) % 1
+    def day_seconds(value) = value.is_a?(Time) ? value.hour * 3600 + value.min * 60 + value.sec : (serial_fraction(value) * 86_400).round % 86_400
+
     def week_number(date, week_start)
       first_day = Date.new(date.year, 1, 1).wday
       (date.yday - 1 + (first_day - week_start) % 7) / 7 + 1
     end
-    def weekday(date, type) = type == 2 ? ((date.wday + 6) % 7) + 1 : type == 3 ? (date.wday + 6) % 7 : date.wday + 1
-    def year_fraction(a, b, basis) = basis == 1 ? (b - a).to_i / (a.leap? ? 366.0 : 365.0) : (b.year - a.year) + (b.yday - a.yday) / 365.0
+    def weekday(date, type)
+      case type
+      when 1 then date.wday + 1
+      when 2 then (date.wday + 6) % 7 + 1
+      when 3 then (date.wday + 6) % 7
+      when 11..17 then (date.wday - (type - 10)) % 7 + 1
+      else raise RangeError
+      end
+    end
+
+    def days360(first, last, european)
+      first_day = [first.day, 30].min
+      last_day = last.day == 31 && (european || first_day == 30) ? 30 : last.day
+      (last.year - first.year) * 360 + (last.month - first.month) * 30 + last_day - first_day
+    end
+
+    def year_fraction(first, last, basis)
+      first, last = last, first if first > last
+      days = (last - first).to_i
+      case basis
+      when 0 then days360(first, last, false) / 360.0
+      when 1 then days / average_year_length(first, last)
+      when 2 then days / 360.0
+      when 3 then days / 365.0
+      when 4 then days360(first, last, true) / 360.0
+      else raise RangeError
+      end
+    end
+
+    def average_year_length(first, last)
+      return (first.year..last.year).sum { |year| Date.leap?(year) ? 366 : 365 } / (last.year - first.year + 1.0) if last > first >> 12
+
+      leap_day = [first, last].map(&:year).uniq.any? { |year| Date.leap?(year) && (first.year == last.year || Date.new(year, 2, 29).between?(first, last)) }
+      leap_day ? 366.0 : 365.0
+    end
+
+    def date_difference(first, last, unit)
+      raise RangeError if first > last
+
+      months = (last.year - first.year) * 12 + last.month - first.month - (last.day < first.day ? 1 : 0)
+      case unit
+      when "Y" then months / 12
+      when "M" then months
+      when "D" then (last - first).to_i
+      when "YM" then months % 12
+      when "MD" then (last - (first >> months)).to_i
+      when "YD" then (last - (first >> months / 12 * 12)).to_i
+      else raise RangeError
+      end
+    end
+
+    def future_value(rate, periods, payment, present, timing)
+      return -(present + payment * periods) if rate.zero?
+
+      growth = (1 + rate)**periods
+      -(present * growth + payment * (1 + rate * timing) * (growth - 1) / rate)
+    end
+
+    def payment_amount(rate, periods, present, future, timing)
+      return -divide(present + future, periods) if rate.zero?
+
+      growth = (1 + rate)**periods
+      -(rate * (future + present * growth)) / ((1 + rate * timing) * (growth - 1))
+    end
 
     def irr(values, guess = 0.1)
       100.times do
@@ -730,7 +1185,9 @@ module Furud
         return guess if value.abs < 1e-9
         return ErrorValue.new(code: :num) if derivative.zero?
 
-        guess -= value / derivative
+        step = value / derivative
+        guess -= step
+        return guess if step.abs < 1e-12
       end
       ErrorValue.new(code: :num)
     end
@@ -750,7 +1207,9 @@ module Furud
         derivative = (rate_equation(periods, payment, present, future, timing, x + 1e-6) - f) / 1e-6
         return ErrorValue.new(code: :num) if derivative.zero?
 
-        x -= f / derivative
+        step = f / derivative
+        x -= step
+        return x if step.abs < 1e-12
       end
       ErrorValue.new(code: :num)
     end
@@ -761,7 +1220,7 @@ module Furud
 
     def db(cost, salvage, life, period, month)
       raise RangeError unless cost.positive? && salvage >= 0 && salvage < cost && life.positive? && period.positive? && month.between?(1, 12)
-      raise RangeError if period > life.ceil + (month < 12 ? 1 : 0)
+      raise RangeError if period > life.ceil + (month < 12 ? 1 : 0) || period > MAX_PERIODS
 
       rate = (1 - (salvage / cost.to_f)**(1.0 / life)).round(3)
       book_value = cost
@@ -780,7 +1239,7 @@ module Furud
     end
 
     def ddb(cost, salvage, life, period, factor)
-      raise RangeError unless cost >= 0 && salvage >= 0 && life.positive? && period.positive? && factor.positive?
+      raise RangeError unless cost >= 0 && salvage >= 0 && life.positive? && period.positive? && factor.positive? && period <= [life, MAX_PERIODS].min
 
       book_value = cost
       depreciation = 0.0

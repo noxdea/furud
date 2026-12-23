@@ -480,7 +480,7 @@ RSpec.describe Furud do
   describe Furud::Functions do
     it "registers the documented standard function set" do
       functions = described_class.standard
-      expect(functions.names.length).to eq(192)
+      expect(functions.names.length).to eq(225)
       expect(functions.call("SUM", 1, 2, 3)).to eq(6)
       expect(functions.call("AVERAGE", [2, 4, 6])).to eq(4)
       expect(functions.call("PMT", 0.1, 12, 1000)).to be_within(0.001).of(-146.763)
@@ -705,12 +705,12 @@ RSpec.describe Furud do
       expect(functions.call("DB", 100, 10, 5, 0)).to eq(Furud::ErrorValue.new(code: :num))
     end
 
-    it "limits XLOOKUP to exact forward matching and validates result dimensions" do
+    it "returns XLOOKUP rows and columns and validates its modes and dimensions" do
       functions = described_class.standard
       lookups = Furud::ArrayValue.new(rows: [[10], [20], [30]])
       results = Furud::ArrayValue.new(rows: [["a", "A"], ["b", "B"], ["c", "C"]])
       expect(functions.call("XLOOKUP", 20, lookups, results)).to eq(Furud::ArrayValue.new(rows: [["b", "B"]]))
-      expect(functions.call("XLOOKUP", 20, [10, 20, 30], ["a", "b", "c"], "missing", -1)).to eq(Furud::ErrorValue.new(code: :value))
+      expect(functions.call("XLOOKUP", 20, [10, 20, 30], ["a", "b", "c"], "missing", 3)).to eq(Furud::ErrorValue.new(code: :value))
       expect(functions.call("XLOOKUP", 20, [10, 20, 30], ["a", "b", "c"], "missing", 0.5)).to eq(Furud::ErrorValue.new(code: :value))
       expect(functions.call("XLOOKUP", 20, [10, 20, 30], ["a", "b"], "missing")).to eq(Furud::ErrorValue.new(code: :value))
       expect(functions.call("XLOOKUP", 40, [10, 20, 30], ["a", "b", "c"])).to eq(Furud::ErrorValue.new(code: :na))

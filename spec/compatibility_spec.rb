@@ -7,7 +7,62 @@ RSpec.describe "spreadsheet compatibility" do
     Furud::Reference.new(row: Integer(row), column: Furud::Formula.column_number(column))
   end
 
+  def engine_with(cells, options = {})
+    engine = Furud::Engine.new(nil, **options)
+    cells.each { |name, input| engine.set(address(name), input) }
+    engine
+  end
+
+  def evaluate(formula, cells = {})
+    engine = engine_with(cells)
+    engine.set(address("Z99"), formula)
+    result = engine.value(address("Z99"))
+    result.is_a?(Furud::ErrorValue) ? result.to_s : result
+  end
+
+  def self.evaluates(description, cases)
+    it description do
+      aggregate_failures do
+        cases.each do |formula, (expected, cells)|
+          actual = evaluate(formula, cells || {})
+          matcher = expected.is_a?(Float) ? be_within([expected.abs * 1e-6, 1e-12].max).of(expected) : eq(expected)
+          expect(actual).to matcher, "#{formula} gave #{actual.inspect}, expected #{expected.inspect}"
+        end
+      end
+    end
+  end
+
   describe "references" do
+    it "reads and tracks cells through absolute references" do
+      engine = engine_with("A1" => 1, "B1" => "=$A$1+1", "C1" => "=A$1+$A1", "D1" => "=$B$1*10")
+      expect(%w[B1 C1 D1].map { |name| engine.value(address(name)) }).to eq([2, 2, 20])
+      engine.set(address("A1"), 5)
+      expect(%w[B1 C1 D1].map { |name| engine.value(address(name)) }).to eq([6, 10, 60])
+      expect(engine.precedents(address("B1"))).to eq([address("A1")])
+    end
+
+    it "reads ranges from a Hash source" do
+      engine = Furud::Engine.new({ ["Sales", 1, 1] => 12, Furud::Reference.new(sheet: "Sales", row: 2, column: 1) => 30 })
+      totals = %w[=SUM(A1:A2) =SUM(A1:C9) =SUM(A:A)].each_with_index.map do |formula, index|
+        total = Furud::Reference.new(sheet: "Sales", row: index + 1, column: 5)
+        engine.set(total, formula)
+        engine.value(total)
+      end
+      expect(totals).to eq([42, 42, 42])
+    end
+
+    it "evaluates whole columns and rows and keeps them through edits" do
+      engine = engine_with("A1" => 1, "A900" => 2, "B1" => 10, "D1" => "=SUM(A:A)", "D2" => "=SUM($A:B)", "D3" => "=SUM(1:1)",
+                           "D4" => "=VLOOKUP(2,A:B,1,FALSE)", "D5" => "=COUNTBLANK(A:A)", "D6" => "=ROWS(A:A)")
+      expect((1..6).map { |row| engine.value(address("D#{row}")) }).to eq([3, 13, 14, 2, 1_048_574, 1_048_576])
+      engine.set(address("A5000"), 4)
+      expect(engine.value(address("D1"))).to eq(7)
+      engine.insert_rows(nil, 1, 1)
+      expect(engine.formula(address("D2"))).to eq("=SUM(A:A)")
+      expect(engine.formula(address("D4"))).to eq("=SUM(2:2)")
+      expect(engine.value(address("D2"))).to eq(7)
+    end
+
     it "round-trips references that A1 and R1C1 notation both claim" do
       origin = address("C3")
       { "=RC5" => "=RC5", "=RC[2]" => "=E3", "=R1C2" => "=$B$1", "=SUM(A:$C)" => "=SUM(A:$C)", "=SUM(2:$3)" => "=SUM(2:$3)",
@@ -39,6 +94,183 @@ RSpec.describe "spreadsheet compatibility" do
       to = Furud::Reference.new(sheet: "Target", row: 2, column: 1)
       ast = Furud::Formula.translate(Furud::Formula.parse("=SUM(Source!A1:B2)", origin: from), from: from, to: to)
       expect(Furud::Formula.render(ast, origin: to)).to eq("=SUM(Source!A2:B3)")
+    end
+
+    it "moves defined names with structural edits" do
+      engine = engine_with("A1" => 1, "A2" => 2)
+      engine.define_name("inputs", Furud::Area.new(top: 1, left: 1, bottom: 2, right: 1))
+      engine.set(address("B5"), "=SUM(inputs)")
+      engine.insert_rows(nil, 1, 1)
+      expect(engine.value(address("B6"))).to eq(3)
+      engine.delete_rows(nil, 2, 2)
+      expect(engine.value(address("B4"))).to eq(Furud::ErrorValue.new(code: :ref))
+    end
+  end
+
+  describe "operators and coercion" do
+    evaluates "applies Excel precedence and keeps powers real and bounded",
+              "=2^3^2" => 64, "=-2^2" => 4, "=0-2^2" => -4, "=2^(3^2)" => 512, "=2^-1" => 0.5, "=2^3%" => 2**0.03,
+              "=(-8)^0.5" => "#NUM!", "=0^0" => "#NUM!", "=0^-1" => "#DIV/0!", "=9^99999999" => "#NUM!", "=1E308*10" => "#NUM!"
+    evaluates "compares by type, then by value",
+              "=1=\"1\"" => false, "=A1>5" => [true, { "A1" => "10" }], "=A1=0" => true, "=A1=\"\"" => true, "=A1=FALSE" => true,
+              "=TRUE>\"z\"" => true, "=0.1+0.2=0.3" => true, "=\"a\"=\"A\"" => true,
+              "=DATE(2024,1,1)=45292" => true, "=DATE(2024,1,1)>45000" => true
+    evaluates "coerces numbers, dates, and logicals from text",
+              "=\"1,234.5\"+1" => 1235.5, "=\"50%\"+0" => 0.5, "=\"2024-01-01\"+0" => 45_292, "=\"6:00 PM\"+0" => 0.75,
+              "=\"x\"+1" => "#VALUE!", "=IF(\"FALSE\",1,2)" => 2, "=IF(\"abc\",1,2)" => "#VALUE!", "=6/2&\" items\"" => "3 items",
+              "=+\"abc\"" => "abc"
+    evaluates "treats text and logicals inside ranges as absent",
+              "=SUM(A1:A3)" => [2, { "A1" => true, "A2" => 2, "A3" => "5" }], "=SUM(A1,1)" => [1, { "A1" => "text" }],
+              "=SUM(\"5\",15,TRUE)" => 21, "=SUM(\"x\")" => "#VALUE!", "=AND(A1:A3)" => [true, { "A1" => true, "A3" => "x" }],
+              "=OR(A1:A2)" => [false, { "A1" => 0, "A2" => "x" }], "=AND(A1:A2)" => "#VALUE!", "=MAXA(A1:A3)" => [-1, { "A1" => -1 }]
+    evaluates "accepts timestamps where a number is expected",
+              "=YEAR(NOW())" => Time.now.year, "=NOW()+1>NOW()" => true, "=MOD(NOW(),1)<1" => true
+    evaluates "maps scalar functions and operators over arrays",
+              "=SUMPRODUCT(--ISNUMBER(SEARCH(\"a\",A1:A3)))" => [2, { "A1" => "cat", "A2" => "dog", "A3" => "Ann" }],
+              "=SUM(IF(A1:A3>1,A1:A3,0))" => [5, { "A1" => 1, "A2" => 2, "A3" => 3 }], "=SUM(IFERROR({6,2}/{0,1},9))" => 11,
+              "=SUM(LEN(A1:A2))" => [5, { "A1" => "ab", "A2" => "cde" }], "=SUM(IFERROR({1,\"x\"}+1,0))" => 2,
+              "=SEQUENCE(1000000)+SEQUENCE(1,1000)" => "#NUM!"
+    evaluates "leaves unselected branches unevaluated",
+              "=SWITCH(1,1,\"a\",2,1/0)" => "a", "=CHOOSE(1,5,1/0)" => 5, "=SWITCH(\"b\",\"a\",1,\"b\",2)" => 2, "=SWITCH(3,1,2)" => "#N/A",
+              "=IF(TRUE,A1,)" => [7, { "A1" => 7 }]
+    evaluates "bounds text growth", "=REPT(\"ab\",20000)" => "#VALUE!", "=LEN(REPT(\"a\",32767))" => 32_767, "=REPT(\"a\",32767)&\"b\"" => "#VALUE!"
+  end
+
+  describe "functions" do
+    evaluates "rounds decimal numbers rather than their binary neighbours",
+              "=ROUNDDOWN(4.35,2)" => 4.35, "=ROUNDUP(2.2,2)" => 2.2, "=ROUNDUP(-3.14159,1)" => -3.2, "=ROUNDDOWN(31415.92654,-2)" => 31_400,
+              "=TRUNC(-8.9)" => -8, "=FLOOR(0.6,0.2)" => 0.6, "=CEILING(4.42,0.05)" => 4.45, "=CEILING(-2.5,2)" => -2,
+              "=FLOOR(2.5,-2)" => "#NUM!", "=CEILING.MATH(-5.5,2,-1)" => -6, "=FLOOR.MATH(-5.5,2,-1)" => -4, "=MROUND(5,0)" => 0,
+              "=QUOTIENT(-7,2)" => -3, "=MOD(5.5,0)" => "#DIV/0!", "=LOG(1000)" => 3, "=LN(0)" => "#NUM!", "=COT(0)" => "#DIV/0!",
+              "=COMBIN(20000,2)" => 199_990_000, "=COMBIN(2,3)" => "#NUM!", "=PRODUCT(A1:A2)" => 0
+    evaluates "ranks and summarizes",
+              "=SUBTOTAL(2,A1:A3)" => [2, { "A1" => 1, "A2" => 2 }], "=SUBTOTAL(103,A1:A3)" => [2, { "A1" => 1, "A2" => "x" }], "=SUBTOTAL(12,1)" => "#VALUE!",
+              "=RANK.EQ(3.5,{7,3.5,3.5,1,2},1)" => 3, "=RANK.AVG(94,{89,88,92,101,94,97,95})" => 4, "=RANK(9,{1,2})" => "#N/A",
+              "=PERCENTILE.INC({1,2,3,4},0.3)" => 1.9, "=PERCENTILE.EXC({1,2,3,6,6,6,7,8,9},0.25)" => 2.5, "=PERCENTILE.EXC({1,2,3},0.01)" => "#NUM!",
+              "=QUARTILE({1,2,4,7,8,9,10,12},1)" => 3.5, "=QUARTILE.EXC({6,7,15,36,39,40,41,42,43,47,49},1)" => 15,
+              "=GEOMEAN(4,5,8,7,11,4,3)" => 5.476986970, "=CORREL({3,2,4,5,6},{9,7,12,15,17})" => 0.997054486,
+              "=SLOPE({2,3,9,1,8,7,5},{6,5,11,7,5,4,4})" => 0.305555556, "=INTERCEPT({2,3,9,1,8},{6,5,11,7,5})" => 0.0483870968,
+              "=MODE(3,3,1,1)" => 3, "=STDEV(1,2,3)" => 1, "=VARP(1,2,3)" => 2 / 3.0, "=LARGE({1,2,3},0)" => "#NUM!", "=COUNT(TRUE,\"5\",\"x\")" => 2,
+              "=COUNT(A1:A2)" => [1, { "A1" => "=1/0", "A2" => 1 }], "=AVERAGEA(A1:A3)" => [2, { "A1" => 2 }],
+              "=SUMPRODUCT({3,4;8,6;1,9},{2,7;6,7;5,3})" => 156, "=SUMPRODUCT({1,2},{1;2})" => "#VALUE!"
+    evaluates "matches criteria by type, wildcard, and blankness",
+              "=COUNTIF(A1:A4,\"<>\")" => [3, { "A1" => 1, "A2" => 2, "A3" => "x" }], "=COUNTIF(A1:A4,\"<>1\")" => [3, { "A1" => 1, "A2" => "x" }],
+              "=COUNTIF(A1:A2,5)" => [2, { "A1" => 5.0, "A2" => "5" }], "=COUNTIF(A1:A2,\"a~*\")" => [1, { "A1" => "a*", "A2" => "ab" }],
+              "=COUNTIF(A1:A2,\">2024-01-31\")" => [1, { "A1" => Date.new(2024, 2, 1), "A2" => Date.new(2024, 1, 1) }],
+              "=COUNTIF(A1:A3,\">0\")" => [1, { "A1" => 1, "A2" => "=1/0", "A3" => "x" }],
+              "=SUMIF(A1:A3,\"x\",B1:B3)" => [4, { "A1" => "x", "A2" => "x", "B1" => 4, "B2" => "n/a" }],
+              "=SUMIF(A1:A2,\"x\",B1:B2)" => ["#DIV/0!", { "A1" => "x", "B1" => "=1/0" }],
+              "=AVERAGEIF(A1:A2,\"x\",B1:B2)" => [4, { "A1" => "x", "A2" => "x", "B1" => 4 }],
+              "=SUMIFS(B1:B2,A1:A2,\"\")" => [6, { "A1" => "x", "B1" => 4, "B2" => 6 }], "=AVERAGEIFS({1,2},{1,2,3},1)" => "#VALUE!",
+              "=MAXIFS(B1:B3,A1:A3,\"x\")" => [4, { "A1" => "x", "A2" => "y", "A3" => "x", "B1" => 4, "B2" => 9, "B3" => 1 }], "=MINIFS({1,2},{1,2},\">1\")" => 2
+    evaluates "looks up values without matching blanks or other types",
+              "=MATCH(5,A1:A9)" => [3, { "A1" => 1, "A2" => 2, "A3" => 3 }], "=MATCH(0,A1:A3,0)" => [3, { "A3" => 0 }],
+              "=MATCH(\"b*\",{\"abc\",\"bcd\"},0)" => 2, "=MATCH(2,{3,2,1},-1)" => 2, "=MATCH(1,{\"1\"},0)" => "#N/A",
+              "=VLOOKUP(1,A1:B2,3,FALSE)" => ["#REF!", { "A1" => 1 }], "=VLOOKUP(2.5,{1,\"a\";2,\"b\";3,\"c\"},2)" => "b",
+              "=VLOOKUP(2,A1:B2,2,FALSE)" => ["ok", { "A1" => "=NA()", "A2" => 2, "B2" => "ok" }], "=HLOOKUP(2,{1,2;3,4},2,FALSE)" => 4,
+              "=LOOKUP(4.2,{4.14;4.19;5.17},{\"red\";\"orange\";\"yellow\"})" => "orange", "=LOOKUP(\"C\",{\"a\",\"b\",\"c\";1,2,3})" => 3,
+              "=INDEX({1,2;3,4},0,2)" => 2, "=SUM(INDEX({1,2;3,4},0,2))" => 6, "=SUM(INDEX({1,2;3,4},2,))" => 7, "=INDEX({1,2,3},2)" => 2,
+              "=INDEX({1,2},1,3)" => "#REF!", "=INDEX({1,2},-1)" => "#VALUE!", "=CHOOSE(0,1,2)" => "#VALUE!",
+              "=SUM(ROW(A5:A7))" => 18, "=SUM(COLUMN(B1:D1))" => 9, "=INDIRECT(\"nope(\")" => "#REF!", "=OFFSET(5,1,1)" => "#VALUE!"
+    evaluates "finds the nearest, wildcard, and last matches with XLOOKUP and XMATCH",
+              "=XLOOKUP(25,{10,20,30},{\"a\",\"b\",\"c\"},,-1)" => "b", "=XLOOKUP(25,{30,10,20},{\"c\",\"a\",\"b\"},,1)" => "c",
+              "=XLOOKUP(\"b*\",{\"abc\",\"bcd\"},{1,2},,2)" => 2, "=XLOOKUP(\"b*\",{\"abc\",\"bcd\"},{1,2},\"none\")" => "none",
+              "=XLOOKUP(1,{1,2,1},{\"first\",\"x\",\"last\"},,0,-1)" => "last", "=XLOOKUP(5,{1,2},{1,2},,-1)" => 2, "=XLOOKUP(5,{1,2},{1,2},,1)" => "#N/A",
+              "=XLOOKUP(1,{1,2},{1,2},,3)" => "#VALUE!", "=XMATCH(2,{1,2,2},0,-1)" => 3, "=XMATCH(\"Gra?\",{\"Apple\",\"Grab\"},2)" => 2
+    evaluates "edits text by character position",
+              "=RIGHT(\"abc\",5)" => "abc", "=LEFT(\"abc\",-1)" => "#VALUE!", "=MID(\"abc\",0,1)" => "#VALUE!", "=MID(\"abc\",9,1)" => "",
+              "=REPLACE(\"abc\",10,1,\"x\")" => "abcx", "=SUBSTITUTE(\"abc\",\"\",\"x\")" => "abc", "=SUBSTITUTE(\"a.a\",\"a\",\"\\0\")" => "\\0.\\0",
+              "=PROPER(\"76BudGet élan\")" => "76Budget Élan", "=SEARCH(\"~?\",\"why?\")" => 4, "=FIND(\"a\",\"abc\",0)" => "#VALUE!",
+              "=TEXTBEFORE(\"a-b-c\",\"-\",2)" => "a-b", "=TEXTAFTER(\"a-b-c\",\"-\",-1)" => "c", "=TEXTAFTER(\"abc\",\"-\")" => "#N/A",
+              "=TEXTBEFORE(\"abc\",\"-\",1,0,1)" => "abc", "=T(5)&T(\"x\")" => "x", "=CHAR(0)" => "#VALUE!", "=UNICHAR(55296)" => "#NUM!"
+    evaluates "computes dates and times",
+              "=DATEVALUE(\"8/22/2011\")" => 40_777, "=DATEVALUE(\"2011/02/23\")" => 40_597, "=HOUR(\"3:30:30 PM\")" => 15, "=MINUTE(TIME(12,45,0))" => 45,
+              "=SECOND(TIME(1,2,3))" => 3, "=WEEKDAY(DATE(2024,1,1),11)" => 1, "=WEEKDAY(DATE(2024,1,1),17)" => 2, "=WEEKDAY(1,9)" => "#NUM!",
+              "=WEEKNUM(DATE(2012,3,9),21)" => 10, "=YEAR(1E10)" => "#NUM!",
+              "=YEARFRAC(DATE(2012,1,1),DATE(2012,7,30))" => 0.580555556, "=YEARFRAC(DATE(2012,1,1),DATE(2012,7,30),1)" => 0.576502732,
+              "=YEARFRAC(DATE(2012,7,30),DATE(2012,1,1),3)" => 0.578082192, "=DATEDIF(DATE(2001,1,1),DATE(2003,1,1),\"Y\")" => 2,
+              "=DATEDIF(\"6/1/2001\",\"8/15/2002\",\"D\")" => 440, "=DATEDIF(\"6/1/2001\",\"8/15/2002\",\"YD\")" => 75, "=DATEDIF(\"1/31/2024\",\"3/1/2024\",\"M\")" => 1,
+              "=WORKDAY(1,1E12)" => "#NUM!"
+    evaluates "keeps financial results fractional",
+              "=SLN(100,10,4)" => 22.5, "=SYD(30000,7500,10,1)" => 4090.909091, "=PMT(0,3,1000)" => -1000 / 3.0, "=EFFECT(0.0525,4)" => 0.0535426674,
+              "=NOMINAL(0.053543,4)" => 0.05250032, "=NPER(0,3,-10)" => 10 / 3.0, "=IPMT(0.1/12,1,36,8000)" => -66.6666667, "=IPMT(0.1,3,3,8000)" => -292.4471299,
+              "=PPMT(0.1/12,1,24,2000)" => -75.62318601, "=PPMT(0.1,5,3,8000)" => "#NUM!", "=RATE(48,-200,8000)" => 0.00770147249,
+              "=ROUND(PMT(RATE(360,-6000,1000000),360,1000000),4)" => -6000, "=ROUND(IRR({-9000000,4000000,4000000,4000000}),6)" => 0.158885,
+              "=DDB(100,10,5,1E12)" => "#NUM!"
+    evaluates "sorts, slices, and stacks arrays",
+              "=TEXTJOIN(\",\",FALSE,SORT({3;1;\"b\";2;\"a\"}))" => "1,2,3,a,b", "=TEXTJOIN(\",\",TRUE,SORTBY({\"a\";\"b\";\"c\"},{2;3;1},-1))" => "b,a,c",
+              "=TEXTJOIN(\",\",TRUE,TAKE({1,2,3;4,5,6},1,-2))" => "2,3", "=TEXTJOIN(\",\",TRUE,DROP({1,2,3;4,5,6},1,1))" => "5,6", "=DROP({1,2},1)" => "#CALC!",
+              "=TEXTJOIN(\",\",TRUE,VSTACK({1,2},{3,4}))" => "1,2,3,4", "=COLUMNS(HSTACK({1,2},3))" => 3, "=ISNA(INDEX(VSTACK({1,2},3),2,2))" => true,
+              "=COLUMNS(UNIQUE({\"a\",\"A\",1,1},TRUE))" => 2
+  end
+
+  describe "recalculation" do
+    it "evaluates a long dependency chain regardless of its direction" do
+      engine = Furud::Engine.new
+      engine.set(address("A20000"), 1)
+      19_999.downto(1) { |row| engine.set(address("A#{row}"), "=A#{row + 1}+1") }
+      expect(engine.value(address("A1"))).to eq(20_000)
+    end
+
+    it "orders cells found through dynamic references" do
+      engine = engine_with("A1" => "=INDIRECT(D2)", "A2" => "=OFFSET(C4,D3,0)", "C5" => "=D1*2", "D1" => 1, "D2" => "C5", "D3" => 1)
+      expect([engine.value(address("A1")), engine.value(address("A2"))]).to eq([2, 2])
+      engine.set(address("D1"), 7)
+      expect([engine.value(address("A1")), engine.value(address("A2"))]).to eq([14, 14])
+    end
+
+    it "updates formulas that read spilled cells" do
+      engine = engine_with("A1" => "=C3*10", "A2" => "=SUM(C2:C4)", "A3" => "=INDIRECT(\"C\"&3)", "C1" => "=SEQUENCE(E1)", "E1" => 3)
+      expect(%w[A1 A2 A3].map { |name| engine.value(address(name)) }).to eq([30, 5, 3])
+      engine.set(address("E1"), 2)
+      expect(%w[A1 A2].map { |name| engine.value(address(name)) }).to eq([0, 2])
+    end
+
+    it "retries a blocked spill once its cells are free and reports feedback as a cycle" do
+      engine = engine_with("A1" => "=SEQUENCE(1,3)", "B1" => 5)
+      expect(engine.value(address("A1"))).to eq(Furud::ErrorValue.new(code: :spill))
+      engine.clear(address("B1"))
+      expect(%w[A1 B1 C1].map { |name| engine.value(address(name)) }).to eq([1, 2, 3])
+
+      engine.set(address("E1"), "=SEQUENCE(1,2,F1+1)")
+      expect(engine.value(address("E1"))).to eq(Furud::ErrorValue.new(code: :cycle))
+    end
+
+    it "reports a loop through a dynamic reference even inside IFERROR" do
+      engine = engine_with("A1" => "=IFERROR(INDIRECT(\"A\"&B1),5)", "B1" => 1)
+      expect(engine.value(address("A1"))).to eq(Furud::ErrorValue.new(code: :cycle))
+    end
+
+    it "feeds evaluated precedents into an iterative cycle and recovers from divergence" do
+      engine = engine_with({ "A1" => "=B1/2+C1", "B1" => "=A1", "C1" => "=D1*2", "D1" => 1 }, iterative: true)
+      expect(engine.value(address("A1"))).to be_within(0.01).of(4)
+      engine.set(address("B1"), "=A1*4")
+      expect(engine.value(address("A1"))).to eq(Furud::ErrorValue.new(code: :cycle))
+      engine.set(address("B1"), "=A1")
+      expect(engine.value(address("A1"))).to be_within(0.01).of(4)
+    end
+
+    it "matches a fresh engine after random edits" do
+      150.times do |seed|
+        random = Random.new(seed)
+        cell = -> { "#{["", "$"].sample(random: random)}#{%w[A B C D E].sample(random: random)}#{["", "$"].sample(random: random)}#{random.rand(1..5)}" }
+        formulas = [-> { "=#{cell.call}+#{cell.call}*2" }, -> { "=SUM(#{cell.call}:#{cell.call})" }, -> { "=SUM(#{cell.call[/[A-E]/]}:E)" },
+                    -> { "=IF(#{cell.call}>3,#{cell.call},#{cell.call})" }, -> { "=OFFSET(#{cell.call},1,0)" }]
+        engine = Furud::Engine.new
+        20.times do
+          target = address("#{%w[A B C D E].sample(random: random)}#{random.rand(1..5)}")
+          case random.rand(6)
+          when 0 then engine.clear(target)
+          when 1..3 then engine.set(target, random.rand(1..9))
+          else engine.set(target, formulas.sample(random: random).call)
+          end
+          engine.recalculate if random.rand(2).zero?
+        end
+        cells = (1..5).flat_map { |row| (1..5).map { |column| Furud::Reference.new(row: row, column: column) } }
+        fresh = Furud::Engine.new
+        cells.each { |reference| fresh.set(reference, engine.formula(reference) || engine.value(reference)) unless engine.value(reference).nil? && engine.formula(reference).nil? }
+        expect(cells.map { |reference| engine.value(reference) }).to eq(cells.map { |reference| fresh.value(reference) }), "seed=#{seed}"
+      end
     end
   end
 end

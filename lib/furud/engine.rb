@@ -4,9 +4,9 @@ require "set"
 
 module Furud
   class Engine
-    ITERATION_FUNCTIONS = %w[NOW TODAY RAND RANDBETWEEN OFFSET].freeze
-    ERROR_HANDLING_FUNCTIONS = %w[IFERROR IFNA FILTER ISERR ISERROR ISNA ISBLANK ISNUMBER ISTEXT ISNONTEXT ISLOGICAL ISEVEN ISODD ISREF ISFORMULA ERROR.TYPE TYPE].freeze
-    REFERENCE_FUNCTIONS = %w[ROW COLUMN ISREF ISFORMULA FORMULATEXT CELL OFFSET].freeze
+    REFERENCE_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF ISFORMULA FORMULATEXT CELL OFFSET].freeze
+    # Spill results can feed back into earlier formulas; past this many passes they are circular.
+    MAX_PASSES = 100
 
     attr_reader :source, :locale
 
@@ -27,17 +27,26 @@ module Furud
       @dynamic_formulas = Set.new
       @volatile_formulas = Set.new
       @evaluating = Set.new
+      @circular = Set.new
       @values = {}
       @previous_values = {}
       @dirty = Set.new
+      @dirty_areas = Set.new
       @precedents = {}
       @dependents = Hash.new { |hash, key| hash[key] = Set.new }
-      @range_dependents = []
+      @range_dependents = AreaIndex.new
+      @cells = CellIndex.new
+      @formula_cells = CellIndex.new
       @names = {}
       @cycles = []
       @spill_values = {}
       @spill_refs = Hash.new { |hash, key| hash[key] = Set.new }
       @spill_parents = {}
+      @blocked_spills = {}
+      @pending = Set.new
+      @stale = Set.new
+      @range_cache = {}
+      @extents = {}
     end
 
     def set(reference, input)
@@ -46,8 +55,10 @@ module Furud
       @previous_values[reference] = @values[reference] unless @previous_values.key?(reference)
       remove_formula(reference)
       @inputs[reference] = input
+      @cells.add(reference)
       if ast
         @formulas[reference] = ast
+        @formula_cells.add(reference)
         @formula_text[reference] = input
         add_formula_edges(reference, ast)
       else
@@ -64,6 +75,7 @@ module Furud
       @previous_values[reference] = @values[reference] unless @previous_values.key?(reference)
       remove_formula(reference)
       @inputs.delete(reference)
+      @cells.delete(reference)
       @formula_text.delete(reference)
       @values.delete(reference)
       @dynamic_formulas.each { |cell| mark_dirty(cell) }
@@ -88,35 +100,37 @@ module Furud
       volatile_references.each { |reference| mark_dirty(reference) }
       return [] if @dirty.empty?
 
-      pending = @dirty.dup
-      @dirty.clear
       previous_spills = @spill_values.dup
-      pending.each { |reference| @previous_values[reference] = @values[reference] unless @previous_values.key?(reference) }
-      formula_order, cycle_groups = strongly_connected_components(pending)
-      @cycles = @cycles.reject { |cycle| cycle.any? { |reference| pending.include?(reference) } } + cycle_groups
-      cycle_members = cycle_groups.flatten.to_set
+      recalculated = nil
+      MAX_PASSES.times do
+        break if @dirty.empty?
 
-      pending.each { |reference| clear_spill(reference) }
+        pending = @dirty.dup
+        clear_dirty
+        recalculated = recalculated ? recalculated | pending : pending
+        recalculate_pass(pending)
+        next if @stale.empty?
 
-      if @iterative
-        cycle_groups.each { |cycle| iterate_cycle(cycle) }
-      else
-        cycle_members.each { |reference| store_value(reference, ErrorValue.new(code: :cycle)) }
+        # Dynamic references record no edges, so they may have read a stale cell too.
+        (@stale | @dynamic_formulas).each { |reference| mark_dirty(reference) }
       end
-
-      formula_order.each do |reference|
-        next if cycle_members.include?(reference)
-
-        evaluate_cell(reference) unless @dirty.include?(reference)
+      @dirty.each do |reference|
+        clear_spill(reference)
+        store_value(reference, ErrorValue.new(code: :cycle)) if @formulas.key?(reference)
       end
-      pending.each { |reference| @previous_values.delete(reference) unless @values.key?(reference) }
-      changed = pending.select do |reference|
+      clear_dirty
+
+      changed = recalculated.select do |reference|
         previous = @previous_values.delete(reference)
         previous != value_without_recalculation(reference)
       end
       spill_cells = previous_spills.keys | @spill_values.keys
       changed.concat(spill_cells.select { |reference| previous_spills[reference] != @spill_values[reference] })
-      changed.uniq.sort_by { |reference| sort_key(reference) }
+      sort_references(changed.uniq)
+    ensure
+      @pending.clear
+      @stale.clear
+      clear_range_cache
     end
 
     def dirty = @dirty.dup
@@ -129,6 +143,8 @@ module Furud
 
     def define_name(name, area)
       normalized = normalize_name(name)
+      return area if @names[normalized] == area
+
       @names[normalized] = area
       rebuild_formula_graph
       @formulas.each_key { |reference| mark_dirty(reference) }
@@ -141,144 +157,215 @@ module Furud
 
     def dependents(reference)
       reference = coerce_reference(reference)
-      direct = @dependents.fetch(reference, Set.new).to_a
-      ranged = @range_dependents.filter_map { |area, owner| owner if area.include?(reference) }
-      (direct + ranged).uniq.sort_by { |cell| sort_key(cell) }
+      dependents = @dependents.fetch(reference, []).to_a
+      @range_dependents.each_containing(reference) { |_area, owners| dependents.concat(owners.to_a) }
+      sort_references(dependents.uniq)
     end
 
     private
 
+    # Dependency tables key cells without their $ markers, so $A$1 and A1 are one cell.
     def coerce_reference(reference)
-      Formula.coerce_reference(reference)
+      plain(Formula.coerce_reference(reference))
+    end
+
+    def plain(reference)
+      return reference unless reference.absolute_row || reference.absolute_column
+
+      Reference.new(sheet: reference.sheet, row: reference.row, column: reference.column)
     end
 
     def remove_formula(reference)
-      old_precedents = @precedents.delete(reference) || []
-      old_precedents.each do |precedent|
+      (@precedents.delete(reference) || []).each do |precedent|
         if precedent.is_a?(Reference)
           @dependents[precedent].delete(reference)
         else
-          @range_dependents.delete([precedent, reference])
+          @range_dependents.delete(precedent, reference)
         end
       end
-      @formulas.delete(reference)
+      @formula_cells.delete(reference) if @formulas.delete(reference)
       @dynamic_formulas.delete(reference)
       @volatile_formulas.delete(reference)
+      @blocked_spills.delete(reference)
       @formula_text.delete(reference)
     end
 
     def add_formula_edges(reference, ast)
-      references = (Formula.references(ast) + dynamic_precedents(ast, reference) + name_precedents(ast, reference)).uniq
+      references = (Formula.references(ast) + dynamic_precedents(ast, reference) + name_precedents(ast, reference))
+        .map { |precedent| precedent.is_a?(Reference) ? plain(precedent) : precedent }.uniq
       @precedents[reference] = references
-      @dynamic_formulas.add(reference) if has_dynamic_indirect?(ast)
+      @dynamic_formulas.add(reference) if dynamic_reference?(ast)
       @volatile_formulas.add(reference) if volatile_formula?(ast)
       references.each do |precedent|
         if precedent.is_a?(Reference)
           @dependents[precedent].add(reference)
         else
-          @range_dependents << [precedent, reference]
+          @range_dependents.add(precedent, reference)
         end
       end
     end
 
     def mark_dirty(reference)
       queue = [reference]
-      visited = Set.new
       index = 0
       while index < queue.length
         current = queue[index]
         index += 1
-        next if visited.include?(current)
+        # Everything downstream of a dirty cell is already dirty.
+        next if index > 1 && @dirty.include?(current)
 
-        visited.add(current)
         @dirty.add(current)
-        queue.concat(@dependents.fetch(current, Set.new).to_a)
-        @range_dependents.each { |area, owner| queue << owner if area.include?(current) }
-        @spill_refs.fetch(current, Set.new).each { |spill_ref| queue.concat(@dependents.fetch(spill_ref, Set.new).to_a) }
+        enqueue_dependents(current, queue)
+        @spill_refs[current].each { |spill_ref| enqueue_dependents(spill_ref, queue) } if @spill_refs.key?(current)
         queue << @spill_parents[current] if @spill_parents[current]
       end
+    end
+
+    def enqueue_dependents(reference, queue)
+      queue.concat(@dependents[reference].to_a) if @dependents.key?(reference)
+      @range_dependents.each_containing(reference) do |area, owners|
+        queue.concat(owners.to_a) if @dirty_areas.add?(area)
+      end
+      @blocked_spills.each { |anchor, area| queue << anchor if area.include?(reference) }
+    end
+
+    def clear_dirty
+      @dirty.clear
+      @dirty_areas.clear
+    end
+
+    def clear_range_cache
+      @range_cache.clear
+      @extents.clear
     end
 
     def volatile_references
       @volatile_formulas
     end
 
-    def dependencies(reference)
-      precedents = @precedents.fetch(reference, [])
-      if precedents.all? { |precedent| precedent.is_a?(Reference) }
-        return precedents.select { |precedent| @formulas.key?(precedent) }
-      end
+    def recalculate_pass(pending)
+      @stale.clear
+      clear_range_cache
+      pending.each { |reference| @previous_values[reference] = @values[reference] unless @previous_values.key?(reference) }
+      formulas = pending.select { |reference| @formulas.key?(reference) }.to_set
+      components = evaluation_order(formulas)
+      @cycles = @cycles.reject { |cycle| cycle.any? { |reference| pending.include?(reference) } }
+      pending.each { |reference| clear_spill(reference) }
+      @pending = formulas
 
-      (precedents.flat_map do |precedent|
-        if precedent.is_a?(Reference)
-          [precedent]
-        else
-          @formulas.each_key.select { |candidate| precedent.include?(candidate) }
-        end
-      end).select { |candidate| @formulas.key?(candidate) }.uniq
-    end
-
-    def strongly_connected_components(pending)
-      formula_cells = pending.select { |reference| @formulas.key?(reference) }
-      index = 0
-      indices = {}
-      low = {}
-      stack = []
-      on_stack = Set.new
-      components = []
-      ordered = []
-      connect = lambda do |reference|
-        indices[reference] = low[reference] = index
-        index += 1
-        stack << reference
-        on_stack.add(reference)
-        precedents = dependencies(reference)
-        precedents.each do |dependency|
-          next unless pending.include?(dependency) && @formulas.key?(dependency)
-
-          if !indices.key?(dependency)
-            connect.call(dependency)
-            low[reference] = [low[reference], low[dependency]].min
-          elsif on_stack.include?(dependency)
-            low[reference] = [low[reference], indices[dependency]].min
-          end
-        end
-        return unless low[reference] == indices[reference]
-
-        if stack.last == reference
-          stack.pop
-          on_stack.delete(reference)
-          ordered << reference
-          components << [reference] if precedents.include?(reference)
+      components.each do |cells, circular|
+        unless circular
+          evaluate_cell(cells.first) if @pending.include?(cells.first)
           next
         end
 
-        component = []
-        loop do
-          member = stack.pop
-          on_stack.delete(member)
-          component << member
-          break if member == reference
-        end
-        component.sort_by! { |cell| sort_key(cell) } if component.length > 1
-        ordered.concat(component)
-        self_reference = precedents.include?(reference)
-        components << component if component.length > 1 || self_reference
+        @cycles << cells
+        @pending.subtract(cells)
+        @iterative ? iterate_cycle(cells) : cells.each { |reference| store_value(reference, ErrorValue.new(code: :cycle)) }
       end
-      formula_cells.sort_by! { |reference| sort_key(reference) }
-      formula_cells.each { |reference| connect.call(reference) unless indices.key?(reference) }
-      [ordered, components]
+    end
+
+    # Tarjan's algorithm over formulas and the areas they read. An area is a node of
+    # its own, so many formulas over one large area share its edges. Returns
+    # [cells, circular] pairs with precedents first.
+    def evaluation_order(formulas)
+      discovered = {}
+      low = {}
+      stack = []
+      loops = {}
+      components = []
+      path = []
+      visit = lambda do |node|
+        discovered[node] = low[node] = discovered.length
+        stack << node
+        path << [node, dependencies(node, formulas), 0]
+      end
+      sort_references(formulas).each do |root|
+        next if discovered.key?(root)
+
+        visit.call(root)
+        until path.empty?
+          frame = path.last
+          node, edges, position = frame
+          if position < edges.length
+            dependency = edges[position]
+            frame[2] += 1
+            if !discovered.key?(dependency)
+              visit.call(dependency)
+            elsif low.key?(dependency)
+              loops[node] = true if dependency == node
+              low[node] = [low[node], discovered[dependency]].min
+            end
+            next
+          end
+
+          path.pop
+          parent = path.last&.first
+          low[parent] = [low[parent], low[node]].min if parent
+          next unless low[node] == discovered[node]
+
+          if stack.last == node
+            stack.pop
+            low.delete(node)
+            components << [[node], loops.key?(node)] if node.is_a?(Reference)
+            next
+          end
+
+          members = stack.pop(stack.length - stack.rindex(node))
+          members.each { |member| low.delete(member) }
+          components << [sort_references(members.grep(Reference)), true]
+        end
+      end
+      components
+    end
+
+    def dependencies(node, formulas)
+      if node.is_a?(Area)
+        cells = (node.bottom - node.top + 1) * (node.right - node.left + 1)
+        if formulas.length < [cells, @formulas.length].min
+          return formulas.select { |reference| node.include?(reference) } + spill_anchors(node, formulas)
+        end
+
+        found = []
+        @formula_cells.each_in(node) { |reference| found << reference if formulas.include?(reference) }
+        return found + spill_anchors(node, formulas)
+      end
+
+      @precedents.fetch(node, []).filter_map do |precedent|
+        next precedent if precedent.is_a?(Area) || formulas.include?(precedent)
+
+        parent = @spill_parents[precedent]
+        parent if parent && formulas.include?(parent)
+      end
+    end
+
+    def spill_anchors(area, formulas)
+      return [] if @spill_parents.empty?
+
+      anchors = Set.new
+      @cells.each_in(area) do |reference|
+        parent = @spill_parents[reference]
+        anchors << parent if parent && formulas.include?(parent)
+      end
+      anchors.to_a
     end
 
     def evaluate_cell(reference)
-      return @values[reference] unless @formulas.key?(reference)
-      return ErrorValue.new(code: :cycle) if @evaluating.include?(reference)
-
+      @pending.delete(reference)
       clear_spill(reference)
       @evaluating.add(reference)
-      store_result(reference, evaluate(@formulas.fetch(reference), reference))
+      result = evaluate(@formulas.fetch(reference), reference)
+      result = ErrorValue.new(code: :cycle) if @circular.delete?(reference)
+      store_result(reference, result)
     ensure
       @evaluating.delete(reference)
+    end
+
+    # Every cell from the first visit to this one is in the loop, even if a
+    # function such as COUNTIF or IFERROR would hide the error it reads.
+    def circular_read(reference)
+      @circular.merge(@evaluating.drop_while { |cell| cell != reference })
+      ErrorValue.new(code: :cycle)
     end
 
     def evaluate(node, origin)
@@ -292,22 +379,18 @@ module Furud
         ArrayValue.new(rows: node.children.map { |row| row.children.map { |child| evaluate(child, origin) } })
       when :unary
         value = evaluate(node.children.first, origin)
-        return value if value.is_a?(ErrorValue)
-        return map_array(value) { |cell| unary(node.value, cell) } if value.is_a?(ArrayValue)
-
-        unary(node.value, value)
+        value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary(node.value, cell) } : unary(node.value, value)
       when :postfix
         value = evaluate(node.children.first, origin)
-        return value if value.is_a?(ErrorValue)
-        return map_array(value) { |cell| Functions.number!(cell) / 100.0 } if value.is_a?(ArrayValue)
-
-        Functions.number!(value) / 100.0
+        value.is_a?(ArrayValue) ? Functions.broadcast([value]) { |cell| unary("%", cell) } : unary("%", value)
       when :binary
         left = evaluate(node.children[0], origin)
         return left if left.is_a?(ErrorValue)
         right = evaluate(node.children[1], origin)
         return right if right.is_a?(ErrorValue)
-        binary(node.value, left, right)
+        return evaluate_binary(node.value, left, right) unless left.is_a?(ArrayValue) || right.is_a?(ArrayValue)
+
+        Functions.broadcast([left, right]) { |a, b| evaluate_binary(node.value, a, b) }
       when :call then evaluate_call(node, origin)
       else ErrorValue.new(code: :value)
       end
@@ -325,157 +408,228 @@ module Furud
       return ErrorValue.new(code: :name) unless entry
       return ErrorValue.new(code: :value) unless entry.accepts?(node.children.length)
 
-      if name == "IF"
-        condition = evaluate(node.children[0], origin)
+      children = node.children
+      case name
+      when "IF"
+        condition = evaluate(children[0], origin)
         return condition if condition.is_a?(ErrorValue)
-        return evaluate(node.children[Functions.truthy?(condition) ? 1 : 2], origin) if node.children[Functions.truthy?(condition) ? 1 : 2]
+        return entry.call(condition, *children.drop(1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
 
-        return false
-      end
-      if %w[IFERROR IFNA].include?(name)
-        value = evaluate(node.children[0], origin)
+        branch = children[Functions.truthy?(condition) ? 1 : 2]
+        return branch ? evaluate(branch, origin) : false
+      when "IFERROR", "IFNA"
+        value = evaluate(children[0], origin)
+        return entry.call(value, evaluate(children[1], origin)) if value.is_a?(ArrayValue)
+
         catch_error = value.is_a?(ErrorValue) && (name == "IFERROR" || value.code == :na)
-        return catch_error ? evaluate(node.children[1], origin) : value
-      end
-      if name == "IFS"
-        node.children.each_slice(2) do |condition_node, result_node|
+        return catch_error ? evaluate(children[1], origin) : value
+      when "IFS"
+        children.each_slice(2) do |condition_node, result_node|
           return ErrorValue.new(code: :value) unless result_node
           condition = evaluate(condition_node, origin)
           return condition if condition.is_a?(ErrorValue)
           return evaluate(result_node, origin) if Functions.truthy?(condition)
         end
         return ErrorValue.new(code: :na)
-      end
-      if name == "INDIRECT"
-        source = evaluate(node.children[0], origin)
-        return source if source.is_a?(ErrorValue)
-        ast = Formula.parse("=#{Functions.text(source)}", origin: origin)
-        return evaluate(ast, origin)
-      end
-      if name == "OFFSET"
+      when "SWITCH"
+        value = evaluate(children[0], origin)
+        return value if value.is_a?(ErrorValue)
+
+        children.drop(1).each_slice(2) do |match_node, result_node|
+          return evaluate(match_node, origin) unless result_node
+          match = evaluate(match_node, origin)
+          return match if match.is_a?(ErrorValue)
+          return evaluate(result_node, origin) if Functions.compare(value, match).zero?
+        end
+        return ErrorValue.new(code: :na)
+      when "CHOOSE"
+        index = evaluate(children[0], origin)
+        return index if index.is_a?(ErrorValue)
+
+        index = Functions.integer!(index)
+        return index.between?(1, children.length - 1) ? evaluate(children[index], origin) : ErrorValue.new(code: :value)
+      when "INDIRECT"
+        return evaluate_indirect(evaluate(children[0], origin), origin)
+      when "OFFSET"
         return evaluate_offset(node, origin)
       end
 
-      args = node.children.map { |child| function_argument(child, name, origin) }
+      args = children.map { |child| function_argument(child, name, origin) }
       args = [origin] if args.empty? && %w[ROW COLUMN].include?(name)
-      error = args.lazy.map { |value| find_error(value) }.find(&:itself)
-      return error if error && !ERROR_HANDLING_FUNCTIONS.include?(name)
-
-      if name == "FORMULATEXT"
+      case name
+      when "FORMULATEXT"
         return @formula_text[args.first] || ErrorValue.new(code: :na)
-      end
-      if name == "ISFORMULA"
+      when "ISFORMULA"
         return @formulas.key?(args.first)
+      when "COUNTBLANK"
+        area = reference_argument(children.first, origin)
+        # Reading a whole column stops at the last used row; the rest is blank.
+        unread = area.is_a?(Area) ? cell_count(area) - args.first.height * args.first.width : 0
+        return entry.call(*args) + unread
       end
-      @functions[name].call(*args)
+      entry.call(*args)
+    end
+
+    def evaluate_indirect(text, origin)
+      return text if text.is_a?(ErrorValue)
+
+      ast = Formula.parse("=#{Functions.text(text)}", origin: origin)
+      return ErrorValue.new(code: :ref) unless %i[reference qualified_reference range name].include?(ast.type)
+
+      evaluate(ast, origin)
+    rescue ParseError
+      ErrorValue.new(code: :ref)
     end
 
     def function_argument(child, name, origin)
-      return child.value if %i[reference qualified_reference].include?(child.type) && REFERENCE_FUNCTIONS.include?(name)
-      if child.type == :range && REFERENCE_FUNCTIONS.include?(name)
-        first, last = child.children.map(&:value)
-        sheet = first.sheet || last.sheet || origin.sheet
-        return Area.new(sheet: sheet, top: first.row, left: first.column, bottom: last.row, right: last.column)
+      reference = reference_argument(child, origin) if REFERENCE_FUNCTIONS.include?(name)
+      return reference if reference
+
+      value = evaluate(child, origin)
+      return value unless Functions::AGGREGATES.include?(name) && !value.is_a?(ArrayValue) && reference_argument(child, origin)
+
+      ArrayValue.new(rows: [[value]])
+    end
+
+    # The cell or area a node points at, or nil when it is an ordinary expression.
+    def reference_argument(node, origin)
+      case node.type
+      when :reference, :qualified_reference then plain(node.value)
+      when :range then range_area(node, origin)
+      when :name
+        named = @names[normalize_name(node.value)]
+        named.respond_to?(:sheet) && named.sheet.nil? ? named.with(sheet: origin.sheet) : named
       end
-      evaluate(child, origin)
     end
 
     def evaluate_offset(node, origin)
       base = function_argument(node.children.fetch(0), "OFFSET", origin)
       return base if base.is_a?(ErrorValue)
+      return ErrorValue.new(code: :value) unless base.is_a?(Reference) || base.is_a?(Area)
+
       area = base.is_a?(Area) ? base : Area.new(sheet: base.sheet || origin.sheet,
                                                  top: base.row, left: base.column,
                                                  bottom: base.row, right: base.column)
       row_shift = Functions.integer!(evaluate(node.children.fetch(1), origin))
       column_shift = Functions.integer!(evaluate(node.children.fetch(2), origin))
-      height = node.children[3] ? Functions.integer!(evaluate(node.children[3], origin)) : area.bottom - area.top + 1
-      width = node.children[4] ? Functions.integer!(evaluate(node.children[4], origin)) : area.right - area.left + 1
+      height, width = [3, 4].map { |index| evaluate(node.children[index], origin) if node.children[index] }
+      height = height.nil? ? area.bottom - area.top + 1 : Functions.integer!(height)
+      width = width.nil? ? area.right - area.left + 1 : Functions.integer!(width)
       return ErrorValue.new(code: :ref) unless height.positive? && width.positive?
+      return ErrorValue.new(code: :ref) unless (area.top + row_shift).positive? && (area.left + column_shift).positive?
 
       shifted = Area.new(sheet: area.sheet, top: area.top + row_shift, left: area.left + column_shift,
                          bottom: area.top + row_shift + height - 1, right: area.left + column_shift + width - 1)
-      return ErrorValue.new(code: :ref) if shifted.top < 1 || shifted.left < 1 || shifted.bottom > 1_048_576 || shifted.right > 16_384
+      return ErrorValue.new(code: :ref) if shifted.top < 1 || shifted.left < 1 || shifted.bottom > Formula::MAX_ROW || shifted.right > Formula::MAX_COLUMN
       return read_cell(Reference.new(sheet: shifted.sheet, row: shifted.top, column: shifted.left)) if height == 1 && width == 1
 
-      range_from_area(shifted, origin)
+      range_from_area(shifted)
     rescue IndexError, ArgumentError, TypeError
       ErrorValue.new(code: :value)
     end
 
     def read_range(node, origin)
-      first, last = node.children.map(&:value)
-      first_sheet = first.sheet || origin.sheet
-      last_sheet = last.sheet || first_sheet
-      return ErrorValue.new(code: :ref) if first_sheet != last_sheet
-
-      area = Area.new(sheet: first_sheet, top: first.row, left: first.column,
-                      bottom: last.row, right: last.column)
-      range_from_area(area, origin)
+      area = range_area(node, origin)
+      area.is_a?(Area) ? range_from_area(area) : area
     end
 
-    def range_from_area(area, origin)
-      cells = area.bottom - area.top + 1
-      columns = area.right - area.left + 1
-      return ErrorValue.new(code: :num) if cells * columns > 1_000_000
+    def range_area(node, origin)
+      first, last = node.children.map(&:value)
+      first_sheet = first.sheet || origin.sheet
+      return ErrorValue.new(code: :ref) if first_sheet != (last.sheet || first_sheet)
 
-      values = Array.new(cells) { Array.new(columns) }
-      @inputs.each do |reference, input|
-        next unless area.include?(reference)
-        next if @formulas.key?(reference)
+      Area.new(sheet: first_sheet, top: first.row, left: first.column, bottom: last.row, right: last.column)
+    end
 
-        values[reference.row - area.top][reference.column - area.left] = input
+    def range_from_area(area)
+      return @range_cache[area] if @range_cache.key?(area)
+
+      shared = @range_dependents.shared?(area)
+      value = read_area(area)
+      @range_cache[area] = value if shared
+      value
+    end
+
+    def read_area(area)
+      if @pending.any?
+        waiting = []
+        @formula_cells.each_in(area) { |reference| waiting << reference if @pending.include?(reference) }
+        waiting.each { |reference| evaluate_cell(reference) if @pending.include?(reference) }
       end
-      if @source&.respond_to?(:each_in)
-        @source.each_in(area) do |reference, value|
-          next unless reference.is_a?(Reference) && area.include?(reference)
-          next if @inputs.key?(reference)
+      area = clip(area) if cell_count(area) > Functions::MAX_CELLS
+      return ErrorValue.new(code: :num) if cell_count(area) > Functions::MAX_CELLS
 
-          values[reference.row - area.top][reference.column - area.left] = value
+      top = area.top
+      left = area.left
+      rows = Array.new(area.bottom - top + 1) { Array.new(area.right - left + 1) }
+      each_source_cell(area) { |reference, value| rows[reference.row - top][reference.column - left] = value }
+      @cells.each_in(area) do |reference|
+        value = @spill_values.fetch(reference) { @values[reference] }
+        value = circular_read(reference) if @evaluating.include?(reference)
+        rows[reference.row - top][reference.column - left] = value
+      end
+      ArrayValue.new(rows: rows)
+    end
+
+    def cell_count(area) = (area.bottom - area.top + 1) * (area.right - area.left + 1)
+
+    # Whole columns and rows only reach as far as the sheet is populated.
+    def clip(area)
+      bottom, right = @extents[area.sheet] ||= sheet_extent(area.sheet)
+      return area unless bottom
+
+      Area.new(sheet: area.sheet, top: area.top, left: area.left,
+               bottom: [area.bottom, [bottom, area.top].max].min, right: [area.right, [right, area.left].max].min)
+    end
+
+    def sheet_extent(sheet)
+      return if @source.respond_to?(:value_at) && !@source.respond_to?(:each_in)
+
+      bottom, right = @cells.extent(sheet)
+      each_source_cell(Area.new(sheet: sheet, top: 1, left: 1, bottom: Formula::MAX_ROW, right: Formula::MAX_COLUMN)) do |reference, value|
+        next if value.nil?
+
+        bottom = reference.row if reference.row > bottom
+        right = reference.column if reference.column > right
+      end
+      [bottom, right]
+    end
+
+    def each_source_cell(area)
+      if @source.respond_to?(:each_in)
+        @source.each_in(area) do |reference, value|
+          yield reference, value if reference.is_a?(Reference) && area.include?(reference)
         end
-      elsif @source&.respond_to?(:value_at)
+      elsif @source.respond_to?(:value_at) || (@source.is_a?(Hash) && cell_count(area) <= @source.length)
         area.top.upto(area.bottom) do |row|
           area.left.upto(area.right) do |column|
             reference = Reference.new(sheet: area.sheet, row: row, column: column)
-            next if @inputs.key?(reference)
-
-            values[row - area.top][column - area.left] = @source.value_at(reference)
+            yield reference, source_value(reference)
           end
         end
-      end
-      @formulas.each_key do |reference|
-        next unless area.include?(reference)
-
-        values[reference.row - area.top][reference.column - area.left] = @values[reference]
-      end
-      @spill_values.each do |reference, value|
-        values[reference.row - area.top][reference.column - area.left] = value if area.include?(reference)
-      end
-      ArrayValue.new(rows: values)
-    end
-
-    def find_error(value)
-      case value
-      when ErrorValue then value
-      when ArrayValue then value.rows.flatten.find { |cell| cell.is_a?(ErrorValue) }
-      when Array then value.flatten.find { |cell| cell.is_a?(ErrorValue) }
+      elsif @source.is_a?(Hash)
+        @source.each do |key, value|
+          reference = key.is_a?(Array) ? Reference.new(sheet: key[0], row: key[1], column: key[2]) : key
+          yield reference, value if reference.is_a?(Reference) && area.include?(reference)
+        end
       end
     end
 
     def read_name(name, origin)
-      value = @names[normalize_name(name)]
-      return ErrorValue.new(code: :name) unless value
-      return read_cell(value) if value.is_a?(Reference)
-      return value unless value.is_a?(Area)
-
-      first = Reference.new(sheet: value.sheet || origin.sheet, row: value.top, column: value.left)
-      last = Reference.new(sheet: value.sheet || origin.sheet, row: value.bottom, column: value.right)
-      read_range(Node.new(type: :range, children: [Node.new(type: :reference, value: first), Node.new(type: :reference, value: last)]), origin)
+      value = reference_argument(Node.new(type: :name, value: name), origin)
+      case value
+      when nil then ErrorValue.new(code: :name)
+      when Reference then read_cell(value)
+      when Area then range_from_area(value)
+      else value
+      end
     end
 
     def read_cell(reference)
-      return ErrorValue.new(code: :cycle) if @evaluating.include?(reference)
+      reference = plain(reference)
+      return circular_read(reference) if @evaluating.include?(reference)
 
-      reference = reference.with(sheet: reference.sheet) if reference.sheet.nil?
+      evaluate_cell(reference) if @pending.include?(reference)
       return @spill_values[reference] if @spill_values.key?(reference)
       return @values[reference] if @values.key?(reference)
 
@@ -492,64 +646,41 @@ module Furud
       nil
     end
 
-    def evaluate_binary_scalar(operator, left, right)
-      case operator
-      when "+" then Functions.number!(left) + Functions.number!(right)
-      when "-" then Functions.number!(left) - Functions.number!(right)
-      when "*" then Functions.number!(left) * Functions.number!(right)
-      when "/"
-        denominator = Functions.number!(right)
-        denominator.zero? ? ErrorValue.new(code: :div0) : Functions.number!(left).to_f / denominator
-      when "^" then Functions.number!(left)**Functions.number!(right)
-      when "&" then Functions.text(left) + Functions.text(right)
-      when "=" then compare(left, right).zero?
-      when "<>" then !compare(left, right).zero?
-      when "<" then compare(left, right).negative?
-      when ">" then compare(left, right).positive?
-      when "<=" then !compare(left, right).positive?
-      when ">=" then !compare(left, right).negative?
-      else ErrorValue.new(code: :value)
-      end
-    end
+    def evaluate_binary(operator, left, right)
+      return left if left.is_a?(ErrorValue)
+      return right if right.is_a?(ErrorValue)
 
-    def binary(operator, left, right)
-      if left.is_a?(ArrayValue) || right.is_a?(ArrayValue)
-        left_matrix = matrix(left); right_matrix = matrix(right)
-        height = [left_matrix.length, right_matrix.length].max
-        width = [left_matrix.first.length, right_matrix.first.length].max
-        return ErrorValue.new(code: :value) unless [height, 1].include?(left_matrix.length) && [height, 1].include?(right_matrix.length) &&
-                                                    [width, 1].include?(left_matrix.first.length) && [width, 1].include?(right_matrix.first.length)
-        return ArrayValue.new(rows: Array.new(height) do |row|
-          Array.new(width) do |column|
-            a = left_matrix[left_matrix.length == 1 ? 0 : row][left_matrix.first.length == 1 ? 0 : column]
-            b = right_matrix[right_matrix.length == 1 ? 0 : row][right_matrix.first.length == 1 ? 0 : column]
-            result = evaluate_binary_scalar(operator, a, b)
-            result
-          end
-        end)
-      end
-      evaluate_binary_scalar(operator, left, right)
+      result = case operator
+               when "+" then Functions.number!(left) + Functions.number!(right)
+               when "-" then Functions.number!(left) - Functions.number!(right)
+               when "*" then Functions.number!(left) * Functions.number!(right)
+               when "/" then Functions.divide(Functions.number!(left), Functions.number!(right))
+               when "^" then Functions.power(Functions.number!(left), Functions.number!(right))
+               when "&" then return Functions.joined(Functions.text(left) + Functions.text(right))
+               when "=" then return Functions.compare(left, right).zero?
+               when "<>" then return !Functions.compare(left, right).zero?
+               when "<" then return Functions.compare(left, right).negative?
+               when ">" then return Functions.compare(left, right).positive?
+               when "<=" then return !Functions.compare(left, right).positive?
+               when ">=" then return !Functions.compare(left, right).negative?
+               else return ErrorValue.new(code: :value)
+               end
+      Functions.finite(result)
+    rescue ZeroDivisionError
+      ErrorValue.new(code: :div0)
+    rescue RangeError
+      ErrorValue.new(code: :num)
+    rescue ArgumentError, TypeError, EncodingError
+      ErrorValue.new(code: :value)
     end
 
     def unary(operator, value)
+      return value if value.is_a?(ErrorValue) || operator == "+"
+
       number = Functions.number!(value)
-      operator == "-" ? -number : number
-    end
-
-    def compare(left, right)
-      if left.is_a?(Numeric) && right.is_a?(Numeric)
-        left <=> right
-      elsif left.is_a?(Date) && right.is_a?(Date)
-        left <=> right
-      else
-        Functions.text(left).downcase <=> Functions.text(right).downcase
-      end
-    end
-
-    def matrix(value) = value.is_a?(ArrayValue) ? value.rows : [[value]]
-
-    def map_array(value)
-      ArrayValue.new(rows: value.rows.map { |row| row.map { |cell| yield cell } })
+      operator == "-" ? -number : number / 100.0
+    rescue ArgumentError, TypeError
+      ErrorValue.new(code: :value)
     end
 
     def store_result(reference, result)
@@ -558,8 +689,8 @@ module Furud
         return result
       end
 
-      height = result.height
-      width = result.width
+      area = Area.new(sheet: reference.sheet, top: reference.row, left: reference.column,
+                      bottom: reference.row + result.height - 1, right: reference.column + result.width - 1)
       spill = {}
       result.rows.each_with_index do |row, row_offset|
         row.each_with_index do |value, column_offset|
@@ -567,26 +698,43 @@ module Furud
 
           target = Reference.new(sheet: reference.sheet, row: reference.row + row_offset,
                                  column: reference.column + column_offset)
-          if target.row > 1_048_576 || target.column > 16_384 || occupied?(target)
-            store_value(reference, ErrorValue.new(code: :spill))
-            return @values[reference]
+          if target.row > Formula::MAX_ROW || target.column > Formula::MAX_COLUMN || occupied?(target)
+            @blocked_spills[reference] = area
+            return store_value(reference, ErrorValue.new(code: :spill))
           end
           spill[target] = value
         end
       end
       store_value(reference, result[0, 0])
+      return @values[reference] if spill.empty?
+
+      clear_range_cache
       @spill_refs[reference] = spill.keys.to_set
       spill.each do |target, value|
+        @cells.add(target)
         @spill_values[target] = value
         @spill_parents[target] = reference
+        mark_stale(target) unless value.nil?
       end
       @values[reference]
     end
 
+    # A formula that read this cell before the spill reached it has to run again.
+    def mark_stale(reference)
+      @dependents[reference].each { |owner| @stale << owner unless @pending.include?(owner) } if @dependents.key?(reference)
+      @range_dependents.each_containing(reference) do |_area, owners|
+        owners.each { |owner| @stale << owner unless @pending.include?(owner) }
+      end
+    end
+
     def clear_spill(reference)
-      @spill_refs.delete(reference)&.each do |spill_ref|
+      @blocked_spills.delete(reference)
+      refs = @spill_refs.delete(reference) or return
+      clear_range_cache
+      refs.each do |spill_ref|
         @spill_values.delete(spill_ref)
         @spill_parents.delete(spill_ref)
+        @cells.delete(spill_ref) unless @inputs.key?(spill_ref)
       end
     end
 
@@ -606,11 +754,15 @@ module Furud
     end
 
     def iterate_cycle(cycle)
-      cycle.each { |reference| @values[reference] = 0 unless @values.key?(reference) }
+      cycle.each { |reference| @values[reference] = 0 if @values[reference].nil? || @values[reference].is_a?(ErrorValue) }
       converged = false
       @max_iterations.times do
         previous = cycle.to_h { |reference| [reference, @values[reference]] }
-        cycle.each { |reference| store_result(reference, evaluate(@formulas.fetch(reference), reference)) }
+        cycle.each do |reference|
+          clear_range_cache
+          clear_spill(reference)
+          store_result(reference, evaluate(@formulas.fetch(reference), reference))
+        end
         converged = cycle.all? do |reference|
           old = previous[reference]; current = @values[reference]
           old.is_a?(Numeric) && current.is_a?(Numeric) ? (old - current).abs <= @epsilon : old == current
@@ -622,39 +774,62 @@ module Furud
 
     def adjust_cells(type, sheet, at, count)
       operation = Adjustment.new(type: type, sheet: sheet, at: at, count: count)
-      moved_inputs = {}
-      moved_formula_text = {}
-      @inputs.each do |reference, input|
+      formulas = @formulas
+      inputs = @inputs
+      @inputs = {}
+      @formulas = {}
+      @formula_text = {}
+      @values = {}
+      @cells = CellIndex.new
+      @formula_cells = CellIndex.new
+      inputs.each do |reference, input|
         moved_reference = move_cell(reference, operation)
         next unless moved_reference
 
-        moved_inputs[moved_reference] = input
-        if @formulas.key?(reference)
-          ast = Formula.adjust(@formulas.fetch(reference), operation)
-          moved_formula_text[moved_reference] = Formula.render(ast, origin: moved_reference)
+        @inputs[moved_reference] = input
+        @cells.add(moved_reference)
+        if formulas.key?(reference)
+          ast = Formula.adjust(formulas.fetch(reference), operation)
+          @formulas[moved_reference] = ast
+          @formula_cells.add(moved_reference)
+          @formula_text[moved_reference] = Formula.render(ast, origin: moved_reference)
+        else
+          @values[moved_reference] = input
         end
       end
-      @inputs = moved_inputs
-      @formula_text = moved_formula_text
-      @formulas = moved_formula_text.to_h { |reference, text| [reference, Formula.parse(text, origin: reference)] }
-      @dynamic_formulas = @formulas.filter_map { |reference, ast| reference if has_dynamic_indirect?(ast) }.to_set
-      @volatile_formulas = @formulas.filter_map { |reference, ast| reference if volatile_formula?(ast) }.to_set
-      @values = @inputs.reject { |reference, _| @formulas.key?(reference) }
+      @names = @names.transform_values { |target| adjust_name(target, operation) }
       @previous_values = {}
       @spill_values.clear
       @spill_refs.clear
       @spill_parents.clear
+      @blocked_spills.clear
       @cycles.clear
       rebuild_formula_graph
-      @dirty = @inputs.keys.to_set
-      @inputs.keys.each { |reference| mark_dirty(reference) }
+      clear_dirty
+      @dirty.merge(@inputs.keys)
       self
+    end
+
+    def adjust_name(target, operation)
+      node = case target
+             when Reference then Node.new(type: :reference, value: target)
+             when Area
+               corners = [[target.top, target.left], [target.bottom, target.right]].map do |row, column|
+                 Node.new(type: :reference, value: Reference.new(sheet: target.sheet, row: row, column: column))
+               end
+               Node.new(type: :range, children: corners)
+             else return target
+             end
+      adjusted = Formula.adjust(node, operation)
+      adjusted.type == :error ? adjusted.value : Formula.references(adjusted).first
     end
 
     def rebuild_formula_graph
       @precedents.clear
       @dependents.clear
       @range_dependents.clear
+      @dynamic_formulas.clear
+      @volatile_formulas.clear
       @formulas.each { |reference, ast| add_formula_edges(reference, ast) }
     end
 
@@ -675,9 +850,13 @@ module Furud
 
     def normalize_name(name) = name.to_s.downcase
 
-    def has_dynamic_indirect?(ast)
+    def dynamic_reference?(ast)
       found = false
-      Formula.visit(ast) { |node| found ||= node.type == :call && node.value == "INDIRECT" && node.children.first&.type != :literal }
+      Formula.visit(ast) do |node|
+        next unless node.type == :call
+
+        found ||= node.value == "OFFSET" || (node.value == "INDIRECT" && node.children.first&.type != :literal)
+      end
       found
     end
 
@@ -687,7 +866,7 @@ module Furud
         next unless node.type == :call
 
         entry = @functions[node.value]
-        found ||= entry&.volatile || ITERATION_FUNCTIONS.include?(node.value)
+        found ||= entry&.volatile
       end
       found
     end
@@ -751,6 +930,10 @@ module Furud
       references
     end
 
-    def sort_key(reference) = [reference.sheet.to_s, reference.row, reference.column]
+    def sort_references(references)
+      references.group_by { |reference| reference.sheet.to_s }.sort_by(&:first).flat_map do |_sheet, group|
+        group.sort_by { |reference| reference.row * (Formula::MAX_COLUMN + 1) + reference.column }
+      end
+    end
   end
 end
