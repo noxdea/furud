@@ -118,7 +118,7 @@ RSpec.describe "spreadsheet compatibility" do
     evaluates "coerces numbers, dates, and logicals from text",
               "=\"1,234.5\"+1" => 1235.5, "=\"50%\"+0" => 0.5, "=\"2024-01-01\"+0" => 45_292, "=\"6:00 PM\"+0" => 0.75,
               "=\"x\"+1" => "#VALUE!", "=IF(\"FALSE\",1,2)" => 2, "=IF(\"abc\",1,2)" => "#VALUE!", "=6/2&\" items\"" => "3 items",
-              "=+\"abc\"" => "abc"
+              "=0.1+0.2&\"\"" => "0.3", "=+\"abc\"" => "abc"
     evaluates "treats text and logicals inside ranges as absent",
               "=SUM(A1:A3)" => [2, { "A1" => true, "A2" => 2, "A3" => "5" }], "=SUM(A1,1)" => [1, { "A1" => "text" }],
               "=SUM(\"5\",15,TRUE)" => 21, "=SUM(\"x\")" => "#VALUE!", "=AND(A1:A3)" => [true, { "A1" => true, "A3" => "x" }],
@@ -270,6 +270,25 @@ RSpec.describe "spreadsheet compatibility" do
         fresh = Furud::Engine.new
         cells.each { |reference| fresh.set(reference, engine.formula(reference) || engine.value(reference)) unless engine.value(reference).nil? && engine.formula(reference).nil? }
         expect(cells.map { |reference| engine.value(reference) }).to eq(cells.map { |reference| fresh.value(reference) }), "seed=#{seed}"
+      end
+    end
+  end
+
+  describe Furud::Format do
+    it "renders numbers, dates, durations, and text the way Excel displays them" do
+      cases = [
+        [5, "000", "005"], [5551234, "000-0000", "555-1234"], [12_345_678_901, "(000) 000-0000", "(1234) 567-8901"], [5, '0 "items"', "5 items"],
+        [2.5, "0", "3"], [0.125, "0.00", "0.13"], [1.005, "0.00", "1.01"], [0.285, "0%", "29%"], [0, "0.0;(0.0)", "0.0"], [-3, "0;(0)", "(3)"],
+        [0.5, "#.##", ".5"], [0, "#", ""], [3, "?0", " 3"], [1234.5, "0.00E+00", "1.23E+03"], [0.00012, "0.0E+0", "1.2E-4"], [12_345, "##0.0E+0", "12.3E+3"],
+        [1_234_567, "#,##0,", "1,235"], [1_234_567, '#,##0.0,,"M"', "1.2M"], [1234.5, "[$€-407]#,##0.00", "€1,234.50"], [12.5, "_(* #,##0.00_)", " 12.50 "],
+        [-5, "[>100]0.0;0", "-5"], [-1234.5, "$#,##0.00", "-$1,234.50"], [true, "0", "TRUE"], [0.1 + 0.2, "General", "0.3"], [1e21, "General", "1E+21"],
+        ["x", '"Name: "@', "Name: x"], ["x", "[<5]0;0.0", "x"],
+        [Date.new(2024, 2, 3), "m/d/yyyy", "2/3/2024"], [Date.new(2024, 2, 3), 'yyyy"年"m"月"d"日"', "2024年2月3日"], [Date.new(2024, 3, 4), "[$-409]ddd, mmmm d", "Mon, March 4"],
+        [0.625, "h:mm AM/PM", "3:00 PM"], [0, "hh:mm AM/PM", "12:00 AM"], [1.5, "[h]:mm", "36:00"], [0.0423726851851852, "h:mm:ss.0", "1:01:01.0"],
+        [Time.utc(2024, 1, 2, 15, 4, 5), "yyyy-mm-dd hh:mm:ss", "2024-01-02 15:04:05"]
+      ]
+      aggregate_failures do
+        cases.each { |value, pattern, expected| expect(described_class.apply(value, described_class.parse(pattern)).first).to eq(expected), "#{value.inspect} as #{pattern}" }
       end
     end
   end

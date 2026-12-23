@@ -6,7 +6,9 @@ module Furud
   module Format
     Section = Data.define(:pattern, :condition, :color)
     Spec = Data.define(:sections, :locale)
-    DATE_TOKENS = %w[yyyy yy mmmm mmm mm m dddd ddd dd d hh h ss s].sort_by { |token| -token.length }.freeze
+    LITERAL = /"(?<quoted>[^"]*)"?|\\(?<escaped>.)|_(?<space>.)|\*(?<fill>.)/m
+    DATE_TOKEN = /\[(?:h+|m+|s+)\]|AM\/PM|A\/P|y+|m+|d+|h+|s+(?:\.0+)?/i
+    NUMBER_TOKEN = /General|[Ee][+-]|./im
     LOCALE_MARKS = {
       en: [".", ","], ja: [".", ","], de: [",", "."], es: [",", "."],
       it: [",", "."], fr: [",", "\u202f"], pt: [",", "."]
@@ -20,6 +22,7 @@ module Furud
         color = section.match(/\[(black|blue|cyan|green|magenta|red|white|yellow|color\d+)\]/i)&.captures&.first&.downcase
         cleaned = section.gsub(/\[(?:<=|>=|<>|=|<|>)-?\d+(?:\.\d+)?\]/, "")
                          .gsub(/\[(?:black|blue|cyan|green|magenta|red|white|yellow|color\d+)\]/i, "")
+                         .gsub(/\[\$([^\]-]*)(?:-[^\]]*)?\]/) { Regexp.last_match(1).empty? ? "" : "\"#{Regexp.last_match(1)}\"" }
         Section.new(pattern: cleaned, condition: condition_match && [condition_match[1], condition_match[2].to_f], color: color&.to_sym)
       end
       Spec.new(sections: sections.freeze, locale: locale.to_sym)
@@ -33,23 +36,15 @@ module Furud
       style = { section: index }
       style[:color] = section.color if section&.color
       return [text_format(value, section&.pattern), style] if value.is_a?(String)
+      return [Functions.text(value), style] if value == true || value == false
 
       pattern = section&.pattern.to_s
       if date_pattern?(pattern)
-        date = if value.is_a?(Time)
-                 value
-               elsif value.is_a?(Date)
-                 value
-               else
-                 serial = numeric(value)
-                 base = Date.new(1899, 12, 30) + serial.floor
-                 seconds = ((serial % 1) * 86_400).round
-                 Time.utc(base.year, base.month, base.day) + seconds
-               end
-        return [format_date(date, pattern), style]
+        return [format_date(value, pattern), style]
       end
 
-      [format_number(value, pattern, spec.locale, index), style]
+      signed = index.zero? || (section.condition.nil? ? spec.sections.any?(&:condition) : !section.condition.first.start_with?("<"))
+      [format_number(value, pattern, spec.locale, signed), style]
     rescue ArgumentError, TypeError, RangeError
       [value.to_s, style || {}]
     end
@@ -106,6 +101,10 @@ module Furud
     def select_section(value, sections)
       return [nil, 0] if sections.empty?
 
+      if value.is_a?(String)
+        index = sections.length > 3 ? 3 : sections.rindex { |section| tokens(section.pattern, NUMBER_TOKEN).include?("@") } || 3
+        return [sections[index], index]
+      end
       conditional = sections.each_with_index.find do |section, _index|
         section.condition && condition_match?(value, *section.condition)
       end
@@ -116,12 +115,10 @@ module Furud
         return [nil, 0]
       end
 
-      index = if value.is_a?(String)
-                3
-              elsif value.is_a?(Numeric) && value.negative?
+      index = if value.is_a?(Numeric) && value.negative?
                 [1, sections.length - 1].min
               elsif value == 0
-                [2, sections.length - 1].min
+                sections.length > 2 ? 2 : 0
               else
                 0
               end
@@ -129,116 +126,175 @@ module Furud
     end
 
     def condition_match?(value, operator, target)
-      value = numeric(value)
+      value = Functions.number!(value)
       { "<" => value < target, "<=" => value <= target, ">" => value > target,
         ">=" => value >= target, "=" => value == target, "<>" => value != target }.fetch(operator)
     end
 
-    def format_number(value, pattern, locale, section_index)
-      value = numeric(value)
-      pattern = "General" if pattern.empty?
-      return general_number(value) if pattern.casecmp?("General")
-
-      raw = unquote(pattern.gsub(/\[(?:h+|m+|s+)\]/i, ""))
-      if raw.include?("%")
-        value *= 100
-      elsif raw.include?("‰")
-        value *= 1000
+    # Literal text comes back as a frozen one-element array, so it never reads as a directive.
+    def tokens(pattern, directive)
+      result = []
+      pattern.scan(/#{LITERAL}|(?<directive>#{directive})|(?<other>.)/m) do
+        match = Regexp.last_match
+        literal = match[:quoted] || match[:escaped] || (" " if match[:space]) || ("" if match[:fill]) || match[:other]
+        result << (literal ? [literal].freeze : match[:directive])
       end
-      placeholders = raw.match(/[0#?][0#?,]*(?:\.[0#?]+)?(?:[Ee][+-]?[0#?]+)?/)
-      return raw.gsub("@", value.to_s) unless placeholders
-
-      number_pattern = placeholders[0]
-      integer_pattern, fractional_pattern = number_pattern.split(".", 2)
-      fractional_pattern = fractional_pattern&.sub(/[Ee].*/, "")
-      decimals = fractional_pattern&.length.to_i
-      rendered = format("%.#{decimals}f", value.abs)
-      integer, fraction = rendered.split(".", 2)
-      grouped = integer_pattern.include?(",") ? group_integer(integer, locale) : integer
-      optional_decimals = fractional_pattern.to_s[/#+\z/]&.length.to_i
-      if optional_decimals.positive?
-        fraction = fraction.sub(/0{1,#{optional_decimals}}\z/, "")
-      end
-      decimal_mark, = LOCALE_MARKS.fetch(locale.to_sym, LOCALE_MARKS[:en])
-      number = fraction.to_s.empty? ? grouped : "#{grouped}#{decimal_mark}#{fraction}"
-      prefix = raw[0...placeholders.begin(0)]
-      suffix = raw[placeholders.end(0)..]
-      number = "-#{number}" if value.negative? && section_index.zero? && !unquote(prefix).match?(/[-(]/)
-      (unquote(prefix) + number + unquote(suffix)).gsub("\\", "")
+      result
     end
 
-    def group_integer(integer, locale)
-      group = LOCALE_MARKS.fetch(locale.to_sym, LOCALE_MARKS[:en])[1]
-      integer.reverse.scan(/.{1,3}/).join(group).reverse
+    def format_number(value, pattern, locale, signed)
+      value = Functions.number!(value)
+      return general_number(value) if pattern.empty? || pattern.casecmp?("General")
+
+      parts = tokens(pattern, NUMBER_TOKEN)
+      negative = value.negative?
+      sign = negative && signed && parts.take_while { |part| !placeholder?(part) }.flatten.none?(/[-(]/) ? "-" : ""
+      unless parts.any? { |part| placeholder?(part) }
+        return sign + parts.map { |part| literal(part) || (part.casecmp?("General") ? general_number(value.abs) : part == "@" ? general_number(value) : part) }.join
+      end
+
+      first = parts.index { |part| placeholder?(part) }
+      point = parts.index(".")
+      exponent = parts.index { |part| part.is_a?(String) && part.match?(/\A[Ee][+-]\z/) }
+      integer_end = point || exponent || parts.length
+      last = parts[0...integer_end].rindex { |part| placeholder?(part) }
+      scaling = [integer_end, exponent || parts.length].uniq.sum do |finish|
+        parts[0...finish].reverse.drop_while { |part| part.is_a?(Array) || part == "%" }.take_while { |part| part == "," }.length
+      end
+      grouped = last ? parts[first..last].include?(",") : false
+      fraction = parts[(point || integer_end)...(exponent || parts.length)].select { |part| placeholder?(part) }
+      whole = parts[0...integer_end].select { |part| placeholder?(part) }
+
+      amount = Functions.decimal(value).abs * 100**parts.count("%") * 1000**parts.count("‰") / 1000**scaling
+      amount, power = scientific(amount, whole.length, fraction.length) if exponent
+      digits = (amount * 10**fraction.length).round.to_s.rjust(fraction.length + 1, "0")
+      integer = digits[0, digits.length - fraction.length].sub(/\A0\z/, "")
+      decimals = digits[(digits.length - fraction.length)..].chars
+      optional = fraction.reverse.zip(decimals.reverse).take_while { |mark, digit| mark != "0" && digit == "0" }.length
+      decimal_mark, group_mark = LOCALE_MARKS.fetch(locale.to_sym, LOCALE_MARKS[:en])
+      group_mark = "" unless grouped
+
+      output = +""
+      remaining = whole.length
+      seen = 0
+      parts.each_with_index do |part, index|
+        if (text = literal(part))
+          output << text
+        elsif exponent && index > exponent
+          output << part unless placeholder?(part)
+        elsif index == exponent
+          width = parts.drop(index).count { |mark| placeholder?(mark) }
+          output << part[0] << (power.negative? ? "-" : part[1] == "+" ? "+" : "") << power.abs.to_s.rjust(width, "0")
+        elsif placeholder?(part) && index < integer_end
+          output << integer_digits(integer, part, remaining, remaining == whole.length, group_mark)
+          remaining -= 1
+        elsif placeholder?(part)
+          if seen < fraction.length - optional then output << decimals[seen]
+          elsif part == "?" then output << " "
+          end
+          seen += 1
+        elsif index == point
+          output << integer if whole.empty?
+          output << decimal_mark if fraction.length > optional
+        elsif part != "," || index < first
+          output << part
+        end
+      end
+      sign + output
+    end
+
+    def placeholder?(part) = part == "0" || part == "#" || part == "?"
+    def literal(part) = (part.first if part.is_a?(Array))
+
+    # The leftmost placeholder also carries every digit that has no placeholder of its own.
+    def integer_digits(integer, mark, position, leftmost, group_mark)
+      last = leftmost ? [integer.length, position].max : position
+      last.downto(position).map do |place|
+        digit = place <= integer.length ? integer[-place] : { "0" => "0", "?" => " " }.fetch(mark, "")
+        separator = digit.match?(/\d/) && place > 1 && (place % 3) == 1 ? group_mark : ""
+        digit + separator
+      end.join
+    end
+
+    def scientific(amount, width, decimals)
+      width = 1 if width.zero?
+      return [amount, 0] if amount.zero?
+
+      power = 0
+      power += 1 while amount >= 10r**(power + 1)
+      power -= 1 while amount < 10r**power
+      power = power.div(width) * width
+      power += width if (amount / 10r**power).round(decimals) >= 10**width
+      [amount / 10r**power, power]
     end
 
     def date_pattern?(pattern)
-      unquote(pattern).match?(/(?:y{2,4}|d{1,4}|m{1,4}|h{1,2}|s{1,2}|AM\/PM)/i)
+      tokens(pattern, DATE_TOKEN).any?(String)
     end
 
     def format_date(value, pattern)
-      date = value.is_a?(Time) ? value.to_date : value
-      pattern = unquote(pattern)
-      hour = value.respond_to?(:hour) ? value.hour : 0
-      minute = value.respond_to?(:min) ? value.min : 0
-      second = value.respond_to?(:sec) ? value.sec : 0
-      tokens = DATE_TOKENS.to_h do |token|
-        value = case token
-                when "yyyy" then date.strftime("%Y")
-                when "yy" then date.strftime("%y")
-                when "mmmm" then date.strftime("%B")
-                when "mmm" then date.strftime("%b")
-                when "mm", "m" then date.strftime("%m")
-                when "dddd" then date.strftime("%A")
-                when "ddd" then date.strftime("%a")
-                when "dd" then date.strftime("%d")
-                when "d" then date.strftime("%-d")
-                when "hh" then format("%02d", hour)
-                when "h" then hour.to_s
-                when "ss" then format("%02d", second)
-                when "s" then second.to_s
-                else token
-                end
-        [token, value]
-      end
-      pattern.gsub(/AM\/PM|yyyy|yy|mmmm|mmm|mm|m|dddd|ddd|dd|d|hh|h|ss|s/i) do |token|
-        next (hour < 12 ? "AM" : "PM") if token.casecmp?("AM/PM")
+      parts = tokens(pattern, DATE_TOKEN)
+      precision = parts.grep(String).filter_map { |part| part[/\As+\.(0+)\z/i, 1]&.length }.max || 0
+      serial = Functions.number!(value)
+      raise RangeError, "date is out of range" unless serial.between?(0, Functions::MAX_SERIAL + 1)
 
-        if %w[m mm].include?(token.downcase)
-          before = Regexp.last_match.pre_match[-1]
-          after = Regexp.last_match.post_match[0]
-          if before == ":" || after == ":"
-            format(token.length == 2 ? "%02d" : "%d", minute)
-          else
-            tokens.fetch(token.downcase, token)
-          end
+      total = (Functions.decimal(serial) * 86_400).round(precision)
+      date = value.is_a?(Date) || value.is_a?(Time) ? value.to_date : Functions::EPOCH + (total / 86_400).floor
+      hour = (total / 3600).floor % 24
+      hour = (hour - 1) % 12 + 1 if parts.any? { |part| part.is_a?(String) && part.match?(%r{\AA(?:M/P)?M?}i) }
+      parts.each_with_index.map do |part, index|
+        next part.first if part.is_a?(Array)
+
+        code = part[0].downcase
+        case code
+        when "["
+          unit = { "h" => 3600, "m" => 60, "s" => 1 }.fetch(part[1].downcase)
+          (total / unit).floor.to_s.rjust(part.length - 2, "0")
+        when "a"
+          mark = (total / 3600).floor % 24 < 12 ? "AM" : "PM"
+          part.length == 3 ? mark[0] : mark
+        when "y" then date.strftime(part.length > 2 ? "%Y" : "%y")
+        when "d" then date.strftime(["%-d", "%d", "%a", "%A"][[part.length, 4].min - 1])
+        when "h" then hour.to_s.rjust([part.length, 2].min, "0")
+        when "s" then second_text(total % 60, part)
         else
-          tokens.fetch(token.downcase, token)
+          if minutes?(parts, index) then ((total / 60).floor % 60).to_s.rjust([part.length, 2].min, "0")
+          elsif part.length == 5 then date.strftime("%B")[0]
+          else date.strftime(["%-m", "%m", "%b", "%B"][[part.length, 4].min - 1])
+          end
         end
-      end
+      end.join
+    end
+
+    def minutes?(parts, index)
+      before = parts[0...index].grep(String).last
+      after = parts.drop(index + 1).grep(String).first
+      before.to_s.match?(/\A\[?h/i) || after.to_s.match?(/\A\[?s/i)
+    end
+
+    def second_text(seconds, part)
+      whole, zeros = part.split(".")
+      text = seconds.floor.to_s.rjust([whole.length, 2].min, "0")
+      zeros ? "#{text}.#{((seconds % 1) * 10**zeros.length).to_i.to_s.rjust(zeros.length, "0")}" : text
     end
 
     def text_format(value, pattern)
       return value.to_s if pattern.nil? || pattern.empty? || pattern.casecmp?("General")
 
-      unquote(pattern).gsub("@", value.to_s)
+      tokens(pattern, NUMBER_TOKEN).map { |part| literal(part) || (part == "@" ? value : part) }.join
     end
 
-    def unquote(pattern)
-      pattern.gsub(/"([^"]*)"/) { Regexp.last_match(1) }
-    end
-
-    def numeric(value)
-      return value.to_f if value.is_a?(Integer)
-      return value if value.is_a?(Numeric)
-      return value.to_time.to_f if value.is_a?(Time)
-      return (value - Date.new(1899, 12, 30)).to_i if value.is_a?(Date)
-
-      Float(value)
-    end
-
+    # Fifteen significant digits, as in Excel's General format.
     def general_number(value)
-      value.to_i == value ? value.to_i.to_s : value.to_s
+      return value.to_s if value.is_a?(Integer) || (value.is_a?(Float) && !value.finite?)
+
+      text = format("%.15g", value)
+      mantissa, exponent = text.split("e")
+      return text unless exponent
+      return text.to_f.to_i.to_s if exponent.to_i.between?(0, 20)
+      return "#{mantissa}E#{exponent}" unless exponent.to_i.between?(-9, -1)
+
+      format("%.#{mantissa.delete("-.").length - 1 - exponent.to_i}f", value)
     end
   end
 end

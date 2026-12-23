@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+Results that change:
+
+- `MATCH`, `VLOOKUP`, and `HLOOKUP` now default to an approximate match when the match argument is omitted, as Excel does. Pass `0` or `FALSE` to require an exact match.
+- `^` is left-associative and unary minus binds tighter than it, so `2^3^2` is 64 and `-2^2` is 4.
+- Comparisons no longer equate a number with its text (`1="1"` is `FALSE`), and order numbers before text before logicals.
+- Aggregates ignore text and logicals that come from a range, while direct arguments are still converted.
+
+Added:
+
+- Whole-column and whole-row references such as `A:C`, `$1:3`, and `Sheet!A:A`.
+- 33 functions: `SUMPRODUCT`, `MAXIFS`, `MINIFS`, `RANK`, `RANK.EQ`, `RANK.AVG`, `PERCENTILE`, `PERCENTILE.INC`, `PERCENTILE.EXC`, `QUARTILE`, `QUARTILE.INC`, `QUARTILE.EXC`, `GEOMEAN`, `CORREL`, `SLOPE`, `INTERCEPT`, `STDEV`, `STDEVP`, `VAR`, `VARP`, `MODE`, `TEXTBEFORE`, `TEXTAFTER`, `T`, `DATEDIF`, `XMATCH`, `SORTBY`, `TAKE`, `DROP`, `VSTACK`, `HSTACK`, `IPMT`, and `PPMT`.
+- Approximate, wildcard, and last-to-first matching in `XLOOKUP`.
+- Single-value functions applied to each element of an array, as in `SUMPRODUCT(--ISNUMBER(SEARCH("a",A1:A9)))`.
+- Scientific notation, thousands scaling, elapsed time, AM/PM, fractional seconds, digit masks such as `000-0000`, and bracketed currency symbols in number formats.
+
+Fixed:
+
+- References with `$` markers now read their cell and recalculate when it changes.
+- Ranges over a Hash source, as in the README quick start, no longer read as empty.
+- Formulas that read spilled cells, a blocked spill whose cells become free, and dynamic `INDIRECT` or `OFFSET` targets are recalculated.
+- Dependency chains of any length are evaluated; a chain of thousands of formulas used to raise `SystemStackError`.
+- Inserting or deleting rows and columns moves defined names, and a range whose first rows are deleted no longer loses rows below the deletion.
+- Translating `Source!A1:B2` keeps both ends on `Source`.
+- Integers with a leading zero are decimal, and names such as `tax2024rate` are no longer read as cells.
+- Powers, repeated text, day counts, and depreciation periods are bounded instead of running without limit.
+- Many function results that differed from Excel, mainly in rounding, criteria, text positions, dates, and finance. See `spec/compatibility_spec.rb` for the cases.
+
+Performance:
+
+- Formulas over ranges recalculate through an index of populated cells, and formulas that share a range read it once.
+
 ## 0.1.0 - 2026-09-23
 
 - Initial release.
