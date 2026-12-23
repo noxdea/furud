@@ -274,6 +274,26 @@ RSpec.describe "spreadsheet compatibility" do
       expect(engine.value(address("A1"))).to be_within(0.01).of(4)
     end
 
+    it "forgets a loop through a spill once an edit ends it" do
+      engine = engine_with("A3" => "=SEQUENCE(3,2,B5)", "D1" => "=A3+1")
+      expect(engine.value(address("A3"))).to eq(Furud::ErrorValue.new(code: :cycle))
+      engine.set(address("B4"), 5)
+      expect(%w[A3 D1].map { |name| engine.value(address(name)) }).to all(eq(Furud::ErrorValue.new(code: :spill)))
+      engine.clear(address("B4"))
+      expect(engine.value(address("A3"))).to eq(Furud::ErrorValue.new(code: :cycle))
+      engine.set(address("B5"), 7)
+      engine.set(address("A3"), "=SEQUENCE(2,2,B5)")
+      expect(%w[A3 B4 D1].map { |name| engine.value(address(name)) }).to eq([7, 10, 8])
+    end
+
+    it "lets a formula read the cells its previous array filled" do
+      engine = engine_with("A1" => "=SEQUENCE(3)", "C1" => "=SUM(A1:A3)")
+      expect(engine.value(address("C1"))).to eq(6)
+      engine.set(address("A1"), "=A2+1")
+      expect(engine.recalculate).to eq(%w[C1 A2 A3].map { |name| address(name) })
+      expect(%w[A1 A2 C1].map { |name| engine.value(address(name)) }).to eq([1, nil, 1])
+    end
+
     it "matches a fresh engine after random edits" do
       150.times do |seed|
         random = Random.new(seed)

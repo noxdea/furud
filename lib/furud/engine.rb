@@ -57,6 +57,7 @@ module Furud
       @blocked_spills = {}
       @pending = Set.new
       @stale = Set.new
+      @unsettled = Set.new
       @range_cache = {}
       @extents = {}
     end
@@ -112,6 +113,9 @@ module Furud
       volatile_references.each { |reference| mark_dirty(reference) }
       return [] if @dirty.empty?
 
+      # Any edit can end a loop through a spill, whose cells are no longer there to trace it by.
+      @unsettled.each { |reference| mark_dirty(reference) }
+      @unsettled.clear
       previous_spills = @spill_values.dup
       recalculated = nil
       MAX_PASSES.times do
@@ -119,8 +123,8 @@ module Furud
 
         pending = @dirty.dup
         clear_dirty
+        recalculate_pass(pending, first: recalculated.nil?)
         recalculated = recalculated ? recalculated | pending : pending
-        recalculate_pass(pending)
         next if @stale.empty?
 
         # Dynamic references record no edges, so they may have read a stale cell too.
@@ -128,7 +132,10 @@ module Furud
       end
       @dirty.each do |reference|
         clear_spill(reference)
-        store_value(reference, ErrorValue.new(code: :cycle)) if @formulas.key?(reference)
+        next unless @formulas.key?(reference)
+
+        store_value(reference, ErrorValue.new(code: :cycle))
+        @unsettled.add(reference)
       end
       clear_dirty
 
@@ -257,12 +264,20 @@ module Furud
       @volatile_formulas.empty? ? @volatile_formulas : @volatile_formulas | @dynamic_formulas
     end
 
-    def recalculate_pass(pending)
+    def recalculate_pass(pending, first:)
       @stale.clear
       clear_range_cache
       pending.each { |reference| @previous_values[reference] = @values[reference] unless @previous_values.key?(reference) }
       formulas = pending.select { |reference| @formulas.key?(reference) }.to_set
       components = evaluation_order(formulas)
+      looped = components.select(&:last).select { |cells, _| cells.any? { |reference| @spill_refs.key?(reference) } }.flat_map(&:first)
+      if looped.any? && first
+        # What these cells spilled before the edits may be all that closes the loop.
+        looped.each { |reference| clear_spill(reference) }
+        components = evaluation_order(formulas)
+      else
+        @unsettled.merge(looped)
+      end
       @cycles = @cycles.reject { |cycle| cycle.any? { |reference| pending.include?(reference) } }
       pending.each { |reference| clear_spill(reference) }
       @pending = formulas
