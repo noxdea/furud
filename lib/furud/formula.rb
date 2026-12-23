@@ -5,7 +5,9 @@ require "strscan"
 module Furud
   module Formula
     Token = Data.define(:type, :value, :position)
-    COLUMNS = (1..16_384).to_h do |number|
+    MAX_ROW = 1_048_576
+    MAX_COLUMN = 16_384
+    COLUMNS = (1..MAX_COLUMN).to_h do |number|
       value = number
       name = +""
       while value.positive?
@@ -21,6 +23,8 @@ module Furud
 
     def parse(source, origin: nil)
       Parser.new(source.to_s, origin: coerce_reference(origin)).parse
+    rescue SystemStackError
+      raise ParseError, "formula is nested too deeply"
     end
 
     def render(ast, origin: nil)
@@ -52,7 +56,8 @@ module Furud
       transform(ast) do |node|
         case node.type
         when :range
-          children = node.children.map { |child| translate_reference(child, from, to) }
+          type = node.children.first.type
+          children = node.children.map { |child| translate_reference(child, from, to, type) }
           children.any? { |child| child.type == :error } ? ref_error_node : Node.new(type: :range, children: children)
         when :reference, :qualified_reference
           translate_reference(node, from, to)
@@ -107,6 +112,8 @@ module Furud
       when :qualified_reference then render_reference(node.value)
       when :range
         first, last = node.children
+        return render_whole_range(first, last.value, origin) if whole_columns?(first.value, last.value) || whole_rows?(first.value, last.value)
+
         if last.type == :reference && first.value.sheet == last.value.sheet
           last = Node.new(type: :reference, value: last.value.with(sheet: nil))
         end
@@ -126,11 +133,30 @@ module Furud
       when :binary
         precedence = PRECEDENCE.fetch(node.value)
         left, right = node.children
-        right_precedence = precedence + (node.value == "^" ? 0 : 1)
-        wrap("#{render_node(left, origin, precedence)}#{node.value}#{render_node(right, origin, right_precedence)}",
+        wrap("#{render_node(left, origin, precedence)}#{node.value}#{render_node(right, origin, precedence + 1)}",
              precedence, parent_precedence)
       else raise Error, "unknown formula node: #{node.type}"
       end
+    end
+
+    def whole_columns?(first, last)
+      first.absolute_row && last.absolute_row && first.row == 1 && last.row == MAX_ROW
+    end
+
+    def whole_rows?(first, last)
+      first.absolute_column && last.absolute_column && first.column == 1 && last.column == MAX_COLUMN
+    end
+
+    def render_whole_range(node, last, origin)
+      first = node.value
+      prefix = node.type == :reference && first.sheet == origin.sheet || first.sheet.nil? ? "" : "#{render_sheet(first.sheet)}!"
+      prefix + [first, last].map do |reference|
+        if whole_columns?(first, last)
+          "#{"$" if reference.absolute_column}#{column_name(reference.column)}"
+        else
+          "#{"$" if reference.absolute_row}#{reference.row}"
+        end
+      end.join(":")
     end
 
     PRECEDENCE = { "=" => 10, "<>" => 10, "<" => 10, ">" => 10, "<=" => 10, ">=" => 10,
@@ -146,16 +172,22 @@ module Furud
       return replaced unless replaced.equal?(node)
 
       children = node.children.map { |child| transform(child, &block) }
-      children == node.children ? node : Node.new(type: node.type, value: node.value, children: children)
+      with_children(node, children)
     end
 
-    def translate_reference(node, from, to)
+    def with_children(node, children)
+      return node if children.each_with_index.all? { |child, index| child.equal?(node.children[index]) }
+
+      Node.new(type: node.type, value: node.value, children: children)
+    end
+
+    def translate_reference(node, from, to, sheet_type = node.type)
       reference = node.value
       row = reference.absolute_row ? reference.row : to.row + reference.row - from.row
       column = reference.absolute_column ? reference.column : to.column + reference.column - from.column
       return ref_error_node if row < 1 || column < 1
 
-      sheet = node.type == :reference && reference.sheet == from.sheet ? to.sheet : reference.sheet
+      sheet = sheet_type == :reference && reference.sheet == from.sheet ? to.sheet : reference.sheet
       ref_node(reference.with(row: row, column: column, sheet: sheet), node.type)
     end
 
@@ -175,7 +207,7 @@ module Furud
           Node.new(type: :range, value: nil, children: [ref_node(adjusted[0], first_node.type), ref_node(adjusted[1], last_node.type)])
       else
         children = node.children.map { |child| adjust_node(child, operation) }
-        children == node.children ? node : Node.new(type: node.type, value: node.value, children: children)
+        Formula.with_children(node, children)
       end
     end
 
@@ -200,6 +232,7 @@ module Furud
       kind = operation.type.to_s.start_with?("insert") ? :insert : :delete
       sheet = first.sheet || last.sheet
       return [first, last] unless operation.sheet.nil? || sheet == operation.sheet
+      return [first, last] if axis == :row ? whole_columns?(first, last) : whole_rows?(first, last)
 
       start = [first.public_send(axis), last.public_send(axis)].min
       finish = [first.public_send(axis), last.public_send(axis)].max
@@ -216,8 +249,8 @@ module Furud
         if overlap >= finish - start + 1
           return ErrorValue.new(code: :ref)
         elsif overlap.positive?
-          finish -= overlap
-          start = operation.at if start >= operation.at
+          finish -= [finish, deleted_end].min - operation.at + 1
+          start = [start, operation.at].min
         elsif start > deleted_end
           start -= operation.count
           finish -= operation.count
@@ -245,13 +278,14 @@ module Furud
     end
 
     def ref_node(reference, node_type = :reference)
-      return Node.new(type: :error, value: ErrorValue.new(code: :ref)) unless reference.row.between?(1, 1_048_576) && reference.column.between?(1, 16_384)
+      return Node.new(type: :error, value: ErrorValue.new(code: :ref)) unless reference.row.between?(1, MAX_ROW) && reference.column.between?(1, MAX_COLUMN)
 
       Node.new(type: node_type, value: reference)
     end
 
     def render_literal(value)
       case value
+      when nil then ""
       when String then "\"#{value.gsub('"', '""')}\""
       when true then "TRUE"
       when false then "FALSE"
@@ -270,6 +304,13 @@ module Furud
     end
 
     class Lexer
+      BOUNDARY = /(?![\p{L}\p{M}\p{N}_.!]|\s*\()/
+      QUALIFIER = /(?:'(?:[^']|'')+'|[\p{L}_][\p{L}\p{M}\p{N}_.]*)!/
+      WHOLE_COLUMNS = /\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}#{BOUNDARY}/
+      WHOLE_ROWS = /\$?\d+:\$?\d+#{BOUNDARY}/
+      A1 = /\$?[A-Za-z]{1,3}\$?\d+#{BOUNDARY}/
+      R1C1 = /R(?:\d+|\[-?\d+\])?C(?:\d+|\[-?\d+\])?#{BOUNDARY}/i
+
       def initialize(source, origin)
         @source = source
         @origin = origin
@@ -291,23 +332,15 @@ module Furud
       private
 
       def next_token(position)
-        if (raw = @scanner.scan(/'(?:[^']|'')+'!\$?[A-Za-z]{1,3}\$?\d+/))
-          sheet, address = raw.split("!", 2)
-          return [:qualified_reference, parse_a1(address, sheet[1...-1].gsub("''", "'")), position]
+        if (raw = @scanner.scan(QUALIFIER))
+          sheet = raw.start_with?("'") ? raw[1...-2].gsub("''", "'") : raw.chop
+          type, value = reference_token(sheet)
+          raise ParseError, "expected a cell reference after sheet name at #{@scanner.pos}" unless type
+
+          return [type == :reference ? :qualified_reference : :qualified_whole_range, value, position]
         end
-        if (raw = @scanner.scan(/[A-Za-z_][A-Za-z0-9_.]*!\$?[A-Za-z]{1,3}\$?\d+/))
-          sheet, address = raw.split("!", 2)
-          return [:qualified_reference, parse_a1(address, sheet), position]
-        end
-        if (raw = @scanner.scan(/R(?:\d+|\[-?\d+\])?C(?:\d+|\[-?\d+\])?/i))
-          return [:reference, parse_r1c1(raw), position]
-        end
-        if (raw = @scanner.scan(/\$?[A-Za-z]{1,3}\$?\d+/))
-          if @scanner.rest.match?(/\A\s*\(/)
-            return [:identifier, raw, position]
-          end
-          return [:reference, parse_a1(raw, nil), position]
-        end
+        type, value = reference_token(nil)
+        return [type, value, position] if type
         if (raw = @scanner.scan(/#(?:DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|CYCLE!|SPILL!|CALC!)/i))
           code = ERROR_CODES[raw.upcase]
           return [:error, ErrorValue.new(code: code), position]
@@ -327,7 +360,9 @@ module Furud
           raise ParseError, "unterminated string at #{position}"
         end
         if (raw = @scanner.scan(/(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?/))
-          value = raw.match?(/[.Ee]/) ? Float(raw) : Integer(raw)
+          value = raw.match?(/[.Ee]/) ? raw.to_f : raw.to_i
+          raise ParseError, "number out of range at #{position}" if value.is_a?(Float) && value.infinite?
+
           return [:number, value, position]
         end
         if (operator = @scanner.scan(/<=|>=|<>|[+\-*\/^&%=<>:(),;{}]/))
@@ -335,7 +370,7 @@ module Furud
                    "{" => :lbrace, "}" => :rbrace, ":" => :colon }[operator] || :operator
           return [type, operator, position]
         end
-        if (identifier = @scanner.scan(/[A-Za-z_\\][A-Za-z0-9_.\\]*/))
+        if (identifier = @scanner.scan(/[\p{L}_\\][\p{L}\p{M}\p{N}_.\\]*/))
           value = identifier.upcase
           return [:boolean, value == "TRUE", position] if %w[TRUE FALSE].include?(value)
 
@@ -345,24 +380,39 @@ module Furud
         raise ParseError, "unexpected character #{@scanner.peek(1).inspect} at #{position}"
       end
 
+      # A1 wins over R1C1 where both match (RC5) because rendering always emits A1.
+      def reference_token(sheet)
+        if (raw = @scanner.scan(WHOLE_COLUMNS))
+          first, last = raw.split(":").map { |name| parse_a1("#{name}$1", sheet) }
+          [:whole_range, [first, last.with(sheet: nil, row: MAX_ROW)]]
+        elsif (raw = @scanner.scan(WHOLE_ROWS))
+          first, last = raw.split(":").map { |row| parse_a1("$A#{row}", sheet) }
+          [:whole_range, [first, last.with(sheet: nil, column: MAX_COLUMN)]]
+        elsif (raw = @scanner.scan(A1))
+          [:reference, parse_a1(raw, sheet)]
+        elsif (raw = @scanner.scan(R1C1))
+          [:reference, parse_r1c1(raw, sheet || @origin.sheet)]
+        end
+      end
+
       def parse_a1(raw, sheet)
         match = /\A(\$?)([A-Za-z]{1,3})(\$?)(\d+)\z/.match(raw)
         column = Formula.column_number(match[2])
-        row = Integer(match[4])
-        raise ParseError, "cell reference outside A1:XFD1048576: #{raw}" unless column && row.between?(1, 1_048_576)
+        row = match[4].to_i
+        raise ParseError, "cell reference outside A1:XFD1048576: #{raw}" unless column && row.between?(1, MAX_ROW)
 
         Reference.new(sheet: sheet, row: row, column: column,
                       absolute_row: !match[3].empty?, absolute_column: !match[1].empty?)
       end
 
-      def parse_r1c1(raw)
+      def parse_r1c1(raw, sheet)
         match = /\AR(?:(\d+)|\[(-?\d+)\])?C(?:(\d+)|\[(-?\d+)\])?\z/i.match(raw)
-        row = match[1] ? Integer(match[1]) : @origin.row + (match[2] ? Integer(match[2]) : 0)
-        column = match[3] ? Integer(match[3]) : @origin.column + (match[4] ? Integer(match[4]) : 0)
-        Reference.new(sheet: @origin.sheet, row: row, column: column,
+        row = match[1] ? match[1].to_i : @origin.row + match[2].to_i
+        column = match[3] ? match[3].to_i : @origin.column + match[4].to_i
+        raise ParseError, "cell reference outside A1:XFD1048576: #{raw}" unless row.between?(1, MAX_ROW) && column.between?(1, MAX_COLUMN)
+
+        Reference.new(sheet: sheet, row: row, column: column,
                       absolute_row: !match[1].nil?, absolute_column: !match[3].nil?)
-      rescue ArgumentError
-        raise ParseError, "invalid R1C1 reference: #{raw}"
       end
     end
 
@@ -398,7 +448,11 @@ module Furud
       end
 
       def multiplicative
-        binary_chain(:unary, %w[* /])
+        binary_chain(:exponent, %w[* /])
+      end
+
+      def exponent
+        binary_chain(:unary, ["^"])
       end
 
       def unary
@@ -407,20 +461,17 @@ module Furud
           return Node.new(type: :unary, value: op, children: [unary])
         end
 
-        exponent
-      end
-
-      def exponent
-        node = postfix
-        if accept_operator("^")
-          node = Node.new(type: :binary, value: "^", children: [node, unary])
-        end
-        node
+        postfix
       end
 
       def postfix
         node = primary
-        node = Node.new(type: :range, value: nil, children: [node, reference_primary]) if current.type == :colon && advance
+        if current.type == :colon
+          raise ParseError, "range endpoint must be a cell reference at #{current.position}" unless %i[reference qualified_reference].include?(node.type)
+
+          advance
+          node = Node.new(type: :range, value: nil, children: [node, reference_primary])
+        end
         node = Node.new(type: :postfix, value: "%", children: [node]) while accept_operator("%")
         node
       end
@@ -434,6 +485,12 @@ module Furud
         when :error then Node.new(type: :error, value: token.value)
         when :reference then Node.new(type: :reference, value: token.value)
         when :qualified_reference then Node.new(type: :qualified_reference, value: token.value)
+        when :whole_range, :qualified_whole_range
+          first, last = token.value
+          Node.new(type: :range, children: [
+            Node.new(type: token.type == :whole_range ? :reference : :qualified_reference, value: first),
+            Node.new(type: :reference, value: last)
+          ])
         when :identifier then identifier(token)
         when :lparen
           node = comparison
@@ -469,7 +526,7 @@ module Furud
         end
 
         children = node.children.map { |child| qualify_sheets(child, default_sheet) }
-        children == node.children ? node : Node.new(type: node.type, value: node.value, children: children)
+        Formula.with_children(node, children)
       end
 
       def identifier(token)
@@ -478,14 +535,14 @@ module Furud
           args = []
           unless current.type == :rparen
             loop do
-              args << comparison
+              args << (%i[separator rparen].include?(current.type) ? Node.new(type: :literal) : comparison)
               break unless current.type == :separator
 
               advance
             end
           end
           expect(:rparen)
-          Node.new(type: :call, value: token.value.delete_prefix("_xlfn.").upcase, children: args)
+          Node.new(type: :call, value: token.value.sub(/\A_xlfn\.(?:_xlws\.)?/i, "").upcase, children: args)
         else
           Node.new(type: :name, value: token.value)
         end
