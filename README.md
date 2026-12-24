@@ -83,7 +83,17 @@ engine.set(total, "=LET(net,A1:A2,rate,0.1,SUM(MAP(net,LAMBDA(n,ROUND(n*(1+rate)
 engine.value(total) # => 46
 ```
 
-A function that calls itself is `#NUM!`, and so is a formula whose functions go through more than 10,000,000 calls and array cells. Optional parameters (`[name]`) and functions stored as defined names are not supported.
+A defined name can hold a formula or a function, which may call itself:
+
+```ruby
+engine.define_name("discount", "=LAMBDA(price,price*(1-$D$1))")
+engine.define_name("factorial", "=LAMBDA(n,IF(n<2,1,n*FACTORIAL(n-1)))")
+engine.set(total, "=DISCOUNT(A1)+FACTORIAL(3)")
+```
+
+References in such a name do not move with the cell that uses it, and one without a sheet name points at that cell's sheet. The names of registered functions take precedence.
+
+A formula is `#NUM!` when more than 200 function calls nest, or fewer if it runs out of stack, and when its functions go through more than 10,000,000 calls and array cells. Optional parameters (`[name]`) are not supported.
 
 ## Number formats
 

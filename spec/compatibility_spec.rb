@@ -71,6 +71,47 @@ RSpec.describe "spreadsheet compatibility" do
       expect(engine.value(address("B2"))).to eq(30)
     end
 
+    it "evaluates defined names that hold formulas and functions" do
+      engine = engine_with("A1" => 100, "A2" => 0.5, "B1" => "=TAX(A1)", "B2" => "=total", "B3" => "=SUM(MAP(A1:A2,tax))",
+        "B4" => "=ROWS(inputs)", "B5" => "=TOTAL(1)", "B6" => "=NOPE(1)", "B7" => "=tax")
+      { "rate" => "=$A$2", "tax" => "=LAMBDA(x,x*(1+rate))", "total" => "=SUM(A1:A2)*2", "inputs" => "=A1:A2" }
+        .each { |name, target| engine.define_name(name, target) }
+      values = ->(row = 1) { (row..row + 6).map { |number| engine.value(address("B#{number}")) } }
+      expect(values.call.map { |value| value.is_a?(Furud::ErrorValue) ? value.to_s : value })
+        .to eq([150, 201, 150.75, 2, "#VALUE!", "#NAME?", "#CALC!"])
+      expect(engine.precedents(address("B1"))).to contain_exactly(address("A1"), address("A2"))
+
+      engine.set(address("A2"), 1)
+      expect(values.call.first(3)).to eq([200, 202, 202])
+      engine.insert_rows(nil, 1)
+      engine.set(address("A3"), 2)
+      expect(values.call(2).first(3)).to eq([300, 204, 306])
+      engine.define_name("total", "=1+1")
+      expect(engine.value(address("B3"))).to eq(2)
+      expect { engine.define_name("total", "1") }.to raise_error(ArgumentError)
+    end
+
+    it "uses the sheet of the calling cell in a named formula" do
+      cell = ->(sheet, column) { Furud::Reference.new(sheet: sheet, row: 1, column: column) }
+      engine = Furud::Engine.new
+      engine.define_name("double", "=A1*2")
+      %w[one two].each_with_index do |sheet, index|
+        engine.set(cell[sheet, 1], index + 1)
+        engine.set(cell[sheet, 2], "=double")
+      end
+      expect(%w[one two].map { |sheet| engine.value(cell[sheet, 2]) }).to eq([2, 4])
+    end
+
+    it "lets a named function call itself up to a limit and stops names that depend on themselves" do
+      engine = engine_with("B1" => "=FACT(5)", "B2" => "=COUNT_DOWN(150)", "B3" => "=COUNT_DOWN(5000)", "B4" => "=first", "B5" => "=SELF(1)")
+      { "fact" => "=LAMBDA(n,IF(n<2,1,n*FACT(n-1)))", "count_down" => "=LAMBDA(n,IF(n=0,0,1+COUNT_DOWN(n-1)))",
+        "first" => "=second+1", "second" => "=first+1", "self" => "=LAMBDA(n,n+B5)" }.each { |name, target| engine.define_name(name, target) }
+      values = -> { (1..5).map { |row| engine.value(address("B#{row}")) }.map { |value| value.is_a?(Furud::ErrorValue) ? value.to_s : value } }
+      expect(values.call).to eq([120, 150, "#NUM!", "#CYCLE!", "#CYCLE!"])
+      engine.set(address("B1"), "=COUNT_DOWN(60)")
+      expect(Fiber.new { values.call }.resume.first).to eq(60).or eq("#NUM!")
+    end
+
     it "renders a function that is called where it is written" do
       source = "=LAMBDA(x,LAMBDA(y,x+y))(1)(A1:B2)"
       expect(Furud::Formula.render(Furud::Formula.parse(source))).to eq(source)

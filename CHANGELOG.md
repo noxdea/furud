@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Accept formulas in `Engine#define_name`, so that a name can hold a calculation or a `LAMBDA` function to call as `=TAX(A1)`.
+- Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.
+
 ## 0.2.0 - 2026-12-24
 
 Results that change:

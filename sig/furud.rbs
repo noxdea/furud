@@ -84,7 +84,7 @@ module Furud
     def delete_rows: (String? sheet, Integer at, ?Integer count) -> self
     def insert_columns: (String? sheet, Integer at, ?Integer count) -> self
     def delete_columns: (String? sheet, Integer at, ?Integer count) -> self
-    def define_name: (String name, (Reference | Area) area) -> (Reference | Area)
+    def define_name: (String name, Reference | Area | String target) -> (Reference | Area | String)
     def precedents: (Reference) -> Array[Reference | Area]
     def dependents: (Reference) -> Array[Reference]
   end

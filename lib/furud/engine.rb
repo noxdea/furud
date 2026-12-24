@@ -9,6 +9,8 @@ module Furud
     MAX_PASSES = 100
     # Function calls plus array cells that the LAMBDA functions of one formula may go through.
     MAX_LAMBDA_WORK = 10_000_000
+    # Functions of one formula that may be running at once, so that one calling itself cannot use up the stack.
+    MAX_LAMBDA_DEPTH = 200
 
     # Unwinds to the first visit of the cell read again. Every cell on the way is in
     # the loop, even if a function such as COUNTIF or IFERROR would hide the error.
@@ -25,7 +27,7 @@ module Furud
     Local = Data.define(:value, :reference) do
       def initialize(value:, reference: nil) = super
     end
-    Scope = Struct.new(:locals, :running, :work)
+    Scope = Struct.new(:locals, :running, :named, :work)
     private_constant :CircularRead, :Local, :Scope
 
     attr_reader :source, :locale
@@ -57,6 +59,7 @@ module Furud
       @cells = CellIndex.new
       @formula_cells = CellIndex.new
       @names = {}
+      @named_formulas = {}
       @cycles = []
       @spill_values = {}
       @spill_refs = Hash.new { |hash, key| hash[key] = Set.new }
@@ -169,14 +172,16 @@ module Furud
     def insert_columns(sheet, at, count = 1) = adjust_cells(:insert_columns, sheet, at, count)
     def delete_columns(sheet, at, count = 1) = adjust_cells(:delete_columns, sheet, at, count)
 
-    def define_name(name, area)
+    # The target is a Reference, an Area, or a formula such as "=LAMBDA(x,x*2)".
+    def define_name(name, target)
       normalized = normalize_name(name)
-      return area if @names[normalized] == area
+      target = name_target(target) if target.is_a?(String)
+      return target if @names[normalized] == target
 
-      @names[normalized] = area
+      @names[normalized] = target
       rebuild_formula_graph
       @formulas.each_key { |reference| mark_dirty(reference) }
-      area
+      target
     end
 
     def precedents(reference)
@@ -219,11 +224,13 @@ module Furud
     end
 
     def add_formula_edges(reference, ast)
-      references = (Formula.references(ast) + dynamic_precedents(ast, reference) + name_precedents(ast, reference))
+      formulas = with_named_formulas(ast, reference)
+      references = formulas
+        .flat_map { |node| Formula.references(node) + dynamic_precedents(node, reference) + name_precedents(node, reference) }
         .map { |precedent| precedent.is_a?(Reference) ? plain(precedent) : precedent }.uniq
       @precedents[reference] = references
-      @dynamic_formulas.add(reference) if dynamic_reference?(ast)
-      @volatile_formulas.add(reference) if volatile_formula?(ast)
+      @dynamic_formulas.add(reference) if formulas.any? { |node| dynamic_reference?(node) }
+      @volatile_formulas.add(reference) if formulas.any? { |node| volatile_formula?(node) }
       references.each do |precedent|
         if precedent.is_a?(Reference)
           @dependents[precedent].add(reference)
@@ -406,6 +413,8 @@ module Furud
       outer = @scope
       @scope = nil
       evaluate(@formulas.fetch(reference), reference)
+    rescue SystemStackError
+      ErrorValue.new(code: :num)
     ensure
       @scope = outer
     end
@@ -455,7 +464,7 @@ module Furud
       return invoke(function, node.children.map { |child| local(child, origin) }, origin) if function.is_a?(Lambda)
 
       entry = @functions[name]
-      return ErrorValue.new(code: :name) unless entry
+      return invoke_named(name, node.children, origin) unless entry
       return ErrorValue.new(code: :value) unless entry.accepts?(node.children.length)
 
       children = node.children
@@ -582,14 +591,20 @@ module Furud
       value.is_a?(ArrayValue) && value.height == 1 && value.width == 1 ? value[0, 0] : ErrorValue.new(code: :calc)
     end
 
-    # A function never runs inside itself, so calls end and nest no deeper than the formula is written.
+    def invoke_named(name, arguments, origin)
+      function = read_name(name, origin)
+      return function if function.is_a?(ErrorValue)
+
+      invoke(function, arguments.map { |child| local(child, origin) }, origin)
+    end
+
     def invoke(function, arguments, origin)
       raise TypeError, "not a function" unless function.is_a?(Lambda)
       raise ArgumentError, "wrong number of arguments" unless arguments.length == function.names.length
 
       with_locals(function.locals.merge(function.names.zip(arguments).to_h)) do
         running = @scope.running
-        raise RangeError, "LAMBDA calls itself" if running.any? { |body| body.equal?(function.body) }
+        raise RangeError, "LAMBDA calls nest too deeply" if running.length >= MAX_LAMBDA_DEPTH
 
         count_work(1)
         running.push(function.body)
@@ -607,7 +622,7 @@ module Furud
     end
 
     def with_locals(locals)
-      scope = @scope ||= Scope.new({}, [], 0)
+      scope = @scope ||= Scope.new({}, [], [], 0)
       outer = scope.locals
       scope.locals = locals
       yield
@@ -655,6 +670,8 @@ module Furud
         return local.reference if local
 
         named = @names[normalize_name(node.value)]
+        return if named.is_a?(String)
+
         named.respond_to?(:sheet) && named.sheet.nil? ? named.with(sheet: origin.sheet) : named
       end
     end
@@ -771,6 +788,7 @@ module Furud
     def read_name(name, origin)
       local = local_named(name)
       return local.value if local
+      return evaluate_named(normalize_name(name), origin) if @names[normalize_name(name)].is_a?(String)
 
       value = reference_argument(Node.new(type: :name, value: name), origin)
       case value
@@ -778,6 +796,21 @@ module Furud
       when Reference then read_cell(value)
       when Area then range_from_area(value)
       else value
+      end
+    end
+
+    def evaluate_named(name, origin)
+      ast = named_formula(name, origin)
+      with_locals({}) do
+        named = @scope.named
+        next ErrorValue.new(code: :cycle) if named.include?(name)
+
+        named.push(name)
+        begin
+          evaluate(ast, origin)
+        ensure
+          named.pop
+        end
       end
     end
 
@@ -968,6 +1001,8 @@ module Furud
     end
 
     def adjust_name(target, operation)
+      return Formula.render(Formula.adjust(Formula.parse(target), operation)) if target.is_a?(String)
+
       node = case target
              when Reference then Node.new(type: :reference, value: target)
              when Area
@@ -982,6 +1017,7 @@ module Furud
     end
 
     def rebuild_formula_graph
+      @named_formulas.clear
       @precedents.clear
       @dependents.clear
       @range_dependents.clear
@@ -1069,6 +1105,40 @@ module Furud
         end
       end
       references
+    end
+
+    # A name for a plain range is that range, so that it can be passed on as a reference.
+    def name_target(formula)
+      raise ArgumentError, "a name needs a reference, an area, or a formula" unless formula.start_with?("=")
+
+      ast = Formula.parse(formula)
+      %i[reference qualified_reference range].include?(ast.type) ? plain_target(Formula.references(ast).first) : formula
+    end
+
+    def plain_target(target) = target.is_a?(Reference) ? plain(target) : target
+
+    # References without a sheet belong to the sheet of the cell that uses the name.
+    def named_formula(name, origin)
+      @named_formulas[[name, origin.sheet]] ||=
+        Formula.parse(@names.fetch(name), origin: Reference.new(sheet: origin.sheet, row: 1, column: 1))
+    end
+
+    def with_named_formulas(ast, origin)
+      return [ast] unless @names.any? { |_, target| target.is_a?(String) }
+
+      found = {}
+      nodes = [ast]
+      nodes.each do |node|
+        names = Formula.free_names(node)
+        Formula.visit(node) { |child| names << child.value if child.type == :call && !@functions[child.value] }
+        names.each do |name|
+          name = normalize_name(name)
+          next if found.key?(name) || !@names[name].is_a?(String)
+
+          found[name] = true
+          nodes << named_formula(name, origin)
+        end
+      end
     end
 
     def name_precedents(ast, origin)
