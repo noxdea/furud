@@ -480,7 +480,7 @@ RSpec.describe Furud do
   describe Furud::Functions do
     it "registers the documented standard function set" do
       functions = described_class.standard
-      expect(functions.names.length).to eq(255)
+      expect(functions.names.length).to eq(406)
       expect(functions.call("SUM", 1, 2, 3)).to eq(6)
       expect(functions.call("AVERAGE", [2, 4, 6])).to eq(4)
       expect(functions.call("PMT", 0.1, 12, 1000)).to be_within(0.001).of(-146.763)

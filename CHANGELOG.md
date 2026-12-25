@@ -3,6 +3,13 @@
 ## Unreleased
 
 - Accept formulas in `Engine#define_name`, so that a name can hold a calculation or a `LAMBDA` function to call as `=TAX(A1)`.
+- Add 151 functions that were `#NAME?`:
+  - distributions and their inverses, such as `NORM.DIST`, `T.INV.2T`, `CHISQ.DIST.RT`, `F.INV`, `BINOM.DIST`, and `POISSON.DIST`, with their older names such as `NORMSDIST` and `TINV`;
+  - `LINEST`, `LOGEST`, `TREND`, `GROWTH`, `T.TEST`, `F.TEST`, `CHISQ.TEST`, `Z.TEST`, `COVARIANCE.S`, `SKEW`, `KURT`, `PERCENTRANK`, `TRIMMEAN`, and other statistics of samples;
+  - `MMULT`, `MINVERSE`, `MDETERM`, and `MUNIT`;
+  - `DEC2HEX` and the other conversions between bases, `BASE`, `DECIMAL`, `BITAND`, `ROMAN`, `ARABIC`, and `CONVERT`;
+  - `ASC`, `JIS`, `LENB`, `YEN`, `REGEXTEST`, `REGEXEXTRACT`, and `REGEXREPLACE`;
+  - `RANDARRAY`, `RRI`, `PDURATION`, `FVSCHEDULE`, `ISPMT`, `DOLLARDE`, and `DOLLARFR`.
 - Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.
 
 ## 0.2.0 - 2026-12-24
