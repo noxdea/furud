@@ -280,13 +280,11 @@ module Furud
           result.is_a?(ErrorValue) ? result : Math.sqrt(result)
         end
       end
-      register(registry, "COUNTIF", 2) { |range, criteria| flatten([range]).count(&criterion(criteria)) }
+      register(registry, "COUNTIF", 2) { |range, criteria| matching_indices(range, [range, criteria]).length }
       register(registry, "COUNTIFS", 2..255) { |*xs| matching_indices(xs.first, xs).length }
       { "SUM" => :sum.to_proc, "AVERAGE" => method(:average) }.each do |name, summary|
         register(registry, "#{name}IF", 2..3) do |range, criteria, values = range|
-          test = criterion(criteria)
-          cells = flatten([range])
-          summarize(values, cells.each_index.select { |index| test.call(cells[index]) }, &summary)
+          summarize(values, matching_indices(range, [range, criteria]), &summary)
         end
       end
       { "SUM" => :sum.to_proc, "AVERAGE" => method(:average), "MAX" => ->(numbers) { numbers.max || 0 },
@@ -535,42 +533,43 @@ module Furud
         rows.length == 1 && rows.first.length == 1 ? rows.first.first : ArrayValue.new(rows: rows)
       end
       register(registry, "MATCH", 2..3) do |lookup, array, match_type = 1|
-        values = flatten([array]); type = number!(match_type)
-        index = type.zero? ? values.index(&equality(lookup)) : values.rindex(&ordering(lookup, type.positive? ? -1 : 1))
+        values = array_value(array); type = number!(match_type)
+        index = type.zero? ? find_equal(values, lookup) : type.positive? ? find_last_up_to(values, lookup) : values.cells.rindex(&ordering(lookup, 1))
         index ? index + 1 : ErrorValue.new(code: :na)
       end
       register(registry, "XMATCH", 2..4) do |lookup, array, match_mode = 0, search_mode = 1|
-        index = search_index(flatten([array]), lookup, number!(match_mode), number!(search_mode))
+        index = search_index(array_value(array), lookup, number!(match_mode), number!(search_mode))
         index ? index + 1 : ErrorValue.new(code: :na)
       end
-      register(registry, "VLOOKUP", 3..4) { |lookup, table, column, approximate = true| lookup_table(lookup, row_matrix(table), integer!(column), truthy?(approximate)) }
-      register(registry, "HLOOKUP", 3..4) { |lookup, table, row, approximate = true| lookup_table(lookup, row_matrix(table).transpose, integer!(row), truthy?(approximate)) }
+      register(registry, "VLOOKUP", 3..4) do |lookup, table, column, approximate = true|
+        table = array_value(table)
+        lookup_table(lookup, table.first_column, integer!(column), table.width, truthy?(approximate)) { |found, index| table[found, index] }
+      end
+      register(registry, "HLOOKUP", 3..4) do |lookup, table, row, approximate = true|
+        table = array_value(table)
+        lookup_table(lookup, table.first_row, integer!(row), table.height, truthy?(approximate)) { |found, index| table[index, found] }
+      end
       register(registry, "XLOOKUP", 3..6) do |lookup, lookups, results, not_found = nil, match_mode = 0, search_mode = 1|
         error = [lookup, lookups, results, match_mode, search_mode].find { |value| value.is_a?(ErrorValue) }
         next error if error
 
-        lookup_rows = row_matrix(lookups); result_rows = row_matrix(results)
-        horizontal = lookup_rows.length == 1
-        next ErrorValue.new(code: :value) unless horizontal || lookup_rows.first.length == 1
-
-        result_rows = result_rows.transpose if horizontal
-        values = lookup_rows.flatten(1)
-        next ErrorValue.new(code: :value) unless result_rows.length == values.length
+        values = array_value(lookups); results = array_value(results)
+        horizontal = values.height == 1
+        next ErrorValue.new(code: :value) unless horizontal || values.width == 1
+        next ErrorValue.new(code: :value) unless (horizontal ? results.width : results.height) == values.cells.length
 
         index = search_index(values, lookup, number!(match_mode), number!(search_mode))
         next not_found.nil? ? ErrorValue.new(code: :na) : not_found unless index
 
-        found = result_rows[index]
+        found = horizontal ? results.rows.map { |row| row[index] } : results.rows[index]
         next found.first if found.length == 1
 
         ArrayValue.new(rows: horizontal ? found.map { |value| [value] } : [found])
       end
       register(registry, "LOOKUP", 2..3) do |lookup, vector, result = nil|
-        rows = row_matrix(vector)
-        rows = rows.transpose if rows.first.length > rows.length
-        results = result.nil? ? rows.map(&:last) : flatten([result])
-        index = rows.map(&:first).rindex(&ordering(lookup, -1))
-        index ? results[index] : ErrorValue.new(code: :na)
+        vector = array_value(vector); across = vector.width > vector.height
+        index = find_last_up_to(across ? vector.first_row : vector.first_column, lookup)
+        index ? (result.nil? ? (across ? vector[-1, index] : vector[index, -1]) : array_value(result).cells[index]) : ErrorValue.new(code: :na)
       end
       register(registry, "ADDRESS", 2..5) do |row, column, abs = 1, a1 = true, sheet = nil|
         r = integer!(row); c = integer!(column); mode = integer!(abs)
@@ -1054,26 +1053,25 @@ module Furud
     def matching_indices(values, pairs)
       raise ArgumentError, "criteria must come in pairs" if pairs.length.odd?
 
-      shape = row_matrix(values).map(&:length)
-      pairs.each_slice(2).reduce((0...shape.sum).to_a) do |indices, (range, criteria)|
-        rows = row_matrix(range)
-        raise ArgumentError, "range shapes differ" unless rows.map(&:length) == shape
+      shape = array_value(values)
+      tests = pairs.each_slice(2).map do |range, criteria|
+        range = array_value(range)
+        raise ArgumentError, "range shapes differ" unless range.height == shape.height && range.width == shape.width
 
-        cells = rows.flatten(1); test = criterion(criteria)
-        indices.select { |index| test.call(cells[index]) }
+        [range.cells, criterion(criteria), criterion_positions(range, criteria)]
       end
+      start = tests.filter_map(&:last).min_by(&:length) || (0...shape.height * shape.width)
+      tests.reduce(start) { |indices, (cells, test, _)| indices.select { |index| test.call(cells[index]) } }
     end
 
     def summarize(values, indices)
-      cells = flatten([values])
+      cells = array_value(values).cells
       chosen = indices.map { |index| cells[index] }
       first_error(chosen) || yield(chosen.filter_map { |value| number!(value) if numeric?(value) })
     end
 
     def criterion(criteria)
-      criteria = 0 if criteria.nil?
-      operator, target = text(criteria).match(/\A(<=|>=|<>|=|<|>)?(.*)\z/m).captures
-      number = numeric?(criteria) ? number!(criteria) : numeric_text(target)
+      operator, target, number = criterion_parts(criteria)
       test = case operator
              when nil, "=", "<>"
                if target.empty? then ->(value) { value.nil? || value == "" }
@@ -1089,6 +1087,23 @@ module Furud
       return ->(value) { !value.is_a?(ErrorValue) && !test.call(value) } if operator == "<>"
 
       ->(value) { !value.is_a?(ErrorValue) && test.call(value) }
+    end
+
+    def criterion_parts(criteria)
+      criteria = 0 if criteria.nil?
+      operator, target = text(criteria).match(/\A(<=|>=|<>|=|<|>)?(.*)\z/m).captures
+      [operator, target, numeric?(criteria) ? number!(criteria) : numeric_text(target)]
+    end
+
+    # The cells that a criterion for one value may match, if an index can tell.
+    def criterion_positions(range, criteria)
+      return unless range.lookup_index.worthwhile?
+
+      operator, target, number = criterion_parts(criteria)
+      return if ![nil, "="].include?(operator) || target.empty?
+      return range.lookup_index.number(number, text: true) if number
+
+      range.lookup_index.text(target) unless target.match?(/[*?~]/) || %w[TRUE FALSE].include?(target.upcase)
     end
 
     def wildcard_source(pattern)
@@ -1124,18 +1139,34 @@ module Furud
       ->(value) { !value.nil? && kind(value) == kind(lookup) && compare(value, lookup) * sign >= 0 }
     end
 
+    # The first or the last position of a value.
+    def find_equal(values, lookup, wildcard: true, last: false)
+      test = equality(lookup, wildcard: wildcard); cells = values.cells
+      if values.lookup_index.worthwhile?
+        positions = values.lookup_index.number(number!(lookup)) if lookup.nil? || numeric?(lookup)
+        positions = values.lookup_index.text(lookup) if lookup.is_a?(String) && !(wildcard && lookup.match?(/[*?~]/))
+        return (last ? positions.reverse_each : positions).find { |index| test.call(cells[index]) } if positions
+      end
+      last ? cells.rindex(&test) : cells.index(&test)
+    end
+
+    def find_last_up_to(values, lookup)
+      test = ordering(lookup, -1)
+      found = values.lookup_index.worthwhile? && values.lookup_index.last_up_to(kind(lookup.nil? ? 0 : lookup), &test)
+      found == false ? values.cells.rindex(&test) : found
+    end
+
     def search_index(values, lookup, match_mode, search_mode)
       raise ArgumentError, "unknown match or search mode" unless [-1, 0, 1, 2].include?(match_mode) && [-2, -1, 1, 2].include?(search_mode)
 
-      finder = search_mode == -1 ? :rindex : :index
-      index = values.public_send(finder, &equality(lookup, wildcard: match_mode == 2))
+      index = find_equal(values, lookup, wildcard: match_mode == 2, last: search_mode == -1)
       return index if index || match_mode.zero? || match_mode == 2
 
-      candidates = values.select(&ordering(lookup, match_mode))
+      candidates = values.cells.select(&ordering(lookup, match_mode))
       return if candidates.empty?
 
       nearest = candidates.reduce { |best, value| compare(value, best) * match_mode < 0 ? value : best }
-      values.public_send(finder, &equality(nearest, wildcard: false))
+      find_equal(values, nearest, wildcard: false, last: search_mode == -1)
     end
 
     def kind(value)
@@ -1228,19 +1259,20 @@ module Furud
       value.is_a?(ArrayValue) ? value.rows : value.is_a?(Array) ? value : [[value]]
     end
 
+    def array_value(value) = value.is_a?(ArrayValue) ? value : ArrayValue.new(rows: row_matrix(value))
+
     def row_matrix(value)
       rows = matrix(value)
       rows.empty? || !rows.first.is_a?(Array) ? [rows] : rows
     end
 
-    def lookup_table(lookup, rows, index, approximate)
+    def lookup_table(lookup, keys, index, size, approximate)
       raise ArgumentError, "index must be positive" unless index.positive?
-      return ErrorValue.new(code: :ref) if index > rows.first.length
+      return ErrorValue.new(code: :ref) if index > size
 
-      keys = rows.map(&:first)
-      found = keys.index(&equality(lookup, wildcard: !approximate))
-      found ||= keys.rindex(&ordering(lookup, -1)) if approximate
-      found ? rows[found][index - 1] : ErrorValue.new(code: :na)
+      found = find_equal(keys, lookup, wildcard: !approximate)
+      found ||= find_last_up_to(keys, lookup) if approximate
+      found ? yield(found, index - 1) : ErrorValue.new(code: :na)
     end
 
     EPOCH = Date.new(1899, 12, 30)

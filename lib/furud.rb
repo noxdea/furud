@@ -2,6 +2,7 @@
 
 require_relative "furud/version"
 require_relative "furud/types"
+require_relative "furud/lookup_index"
 require_relative "furud/formula"
 require_relative "furud/functions"
 require_relative "furud/analysis_functions"

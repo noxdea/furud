@@ -64,11 +64,19 @@ module Furud
       raise ArgumentError, "array must not be empty" if rows.empty? || rows.any?(&:empty?)
       raise ArgumentError, "array rows must have equal length" unless rows.map(&:length).uniq.one?
 
+      # What is derived from the rows, which never change.
+      @derived = {}
       super(rows: rows)
     end
 
     def height = rows.length
     def width = rows.first.length
     def [](row, column) = rows[row][column]
+
+    # Every cell, row by row.
+    def cells = @derived[:cells] ||= rows.flatten(1).freeze
+    def first_column = width == 1 ? self : @derived[:first_column] ||= self.class.new(rows: rows.map { |row| row.first(1) })
+    def first_row = height == 1 ? self : @derived[:first_row] ||= self.class.new(rows: rows.first(1))
+    def lookup_index = @derived[:lookup_index] ||= LookupIndex.new(cells)
   end
 end

@@ -10,6 +10,8 @@
   - `DEC2HEX` and the other conversions between bases, `BASE`, `DECIMAL`, `BITAND`, `ROMAN`, `ARABIC`, and `CONVERT`;
   - `ASC`, `JIS`, `LENB`, `YEN`, `REGEXTEST`, `REGEXEXTRACT`, and `REGEXREPLACE`;
   - `RANDARRAY`, `RRI`, `PDURATION`, `FVSCHEDULE`, `ISPMT`, `DOLLARDE`, and `DOLLARFR`.
+- Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.
+- Give a result instead of `#VALUE!` in most searches of a range that holds text with a broken encoding.
 - Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.
 
 ## 0.2.0 - 2026-12-24
