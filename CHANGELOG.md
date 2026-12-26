@@ -10,11 +10,12 @@
   - `DEC2HEX` and the other conversions between bases, `BASE`, `DECIMAL`, `BITAND`, `ROMAN`, `ARABIC`, and `CONVERT`;
   - `ASC`, `JIS`, `LENB`, `YEN`, `REGEXTEST`, `REGEXEXTRACT`, and `REGEXREPLACE`;
   - `RANDARRAY`, `RRI`, `PDURATION`, `FVSCHEDULE`, `ISPMT`, `DOLLARDE`, and `DOLLARFR`.
-- Add 62 more functions that were `#NAME?`:
-  - `PRICE`, `YIELD`, `DURATION`, `COUPNUM`, `ACCRINT`, `DISC`, `TBILLEQ`, and the other functions for bonds and securities, except those for an odd first period;
+- Add 65 more functions that were `#NAME?`:
+  - `PRICE`, `YIELD`, `DURATION`, `COUPNUM`, `ACCRINT`, `DISC`, `ODDFPRICE`, `TBILLEQ`, and the other functions for bonds and securities;
   - `COMPLEX`, `IMSUM`, `IMEXP`, and the other functions for complex numbers;
   - `BESSELI`, `BESSELJ`, `BESSELK`, and `BESSELY`;
-  - `VDB`, `AMORLINC`, `AMORDEGRC`, `ACOT`, `ACOTH`, `PERCENTOF`, `ARRAYTOTEXT`, and `VALUETOTEXT`.
+  - `VDB`, `AMORLINC`, `AMORDEGRC`, `ACOT`, `ACOTH`, `PERCENTOF`, `TRIMRANGE`, `ARRAYTOTEXT`, and `VALUETOTEXT`.
+- Accept the name of a function in place of a `LAMBDA`, as in `=BYROW(A1:C9,SUM)`.
 - Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.
 - Give a result instead of `#VALUE!` in most searches of a range that holds text with a broken encoding.
 - Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.

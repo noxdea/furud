@@ -549,7 +549,8 @@ module Furud
     end
 
     def apply_lambda(name, children, origin)
-      *values, function = children.map { |child| evaluate(child, origin) }
+      values = children[0...-1].map { |child| evaluate(child, origin) }
+      function = function_value(children.last, origin)
       error = [*values, function].find { |value| value.is_a?(ErrorValue) }
       return error if error
 
@@ -585,6 +586,15 @@ module Furud
       end
     end
 
+    # The name of a function stands for it, as in BYROW(A1:C9,SUM). Workbooks store it as _xleta.SUM.
+    def function_value(node, origin)
+      value = evaluate(node, origin)
+      return value unless node.type == :name && value == ErrorValue.new(code: :name) && !@names.key?(normalize_name(node.value))
+
+      entry = @functions[node.value.sub(/\A_xleta\./i, "").upcase]
+      entry ? Lambda.new(names: nil, body: entry, locals: {}) : value
+    end
+
     def single_value(value)
       return value unless value.is_a?(ArrayValue) || value.is_a?(Lambda)
 
@@ -600,6 +610,7 @@ module Furud
 
     def invoke(function, arguments, origin)
       raise TypeError, "not a function" unless function.is_a?(Lambda)
+      return call_entry(function.body, arguments.map(&:value)) unless function.names
       raise ArgumentError, "wrong number of arguments" unless arguments.length == function.names.length
 
       with_locals(function.locals.merge(function.names.zip(arguments).to_h)) do
@@ -614,6 +625,13 @@ module Furud
           running.pop
         end
       end
+    end
+
+    def call_entry(entry, values)
+      count_work(1) if @scope
+      # A cell that is passed on its own is still a cell, so its text and logicals are skipped.
+      values = values.map { |value| value.is_a?(ArrayValue) || value.is_a?(ErrorValue) ? value : ArrayValue.new(rows: [[value]]) } if Functions::AGGREGATES.include?(entry.name)
+      entry.call(*values)
     end
 
     def count_work(amount)

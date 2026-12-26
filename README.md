@@ -74,7 +74,7 @@ Formula errors are values: `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#N/A`, `#NU
 
 Array constants and dynamic-array functions such as `SEQUENCE`, `TRANSPOSE`, and `UNIQUE` return a top-left value and spill into adjacent empty cells. Furud never overwrites non-empty cells; a blocked spill returns `#SPILL!`.
 
-Array support is a subset: rectangular constants, operators and single-value functions applied to each element, and the array functions `SEQUENCE`, `SORT`, `SORTBY`, `TRANSPOSE`, `UNIQUE`, `FILTER`, `TAKE`, `DROP`, `HSTACK`, `VSTACK`, `CHOOSECOLS`, `CHOOSEROWS`, `TOCOL`, `TOROW`, `WRAPCOLS`, `WRAPROWS`, `EXPAND`, `TEXTSPLIT`, `FREQUENCY`, `MMULT`, `MINVERSE`, `MUNIT`, `LINEST`, `LOGEST`, `TREND`, `GROWTH`, `MODE.MULT`, `RANDARRAY`, and `REGEXEXTRACT` are supported. One array holds at most 1,000,000 cells; larger results are `#NUM!`. A whole column or row is read up to the last populated cell of its sheet, which needs a source that is a Hash or implements `each_in`; without either it is `#NUM!`. `FILTER` accepts row or column masks and an optional empty-result fallback. `UNIQUE` compares rows by default or columns with `by_col`, and `exactly_once` keeps only rows or columns that occur once; its mode arguments accept logical values or `0`/`1`, and an empty result is `#CALC!`. Full spreadsheet dynamic-array semantics are not.
+Array support is a subset: rectangular constants, operators and single-value functions applied to each element, and the array functions `SEQUENCE`, `SORT`, `SORTBY`, `TRANSPOSE`, `UNIQUE`, `FILTER`, `TAKE`, `DROP`, `HSTACK`, `VSTACK`, `CHOOSECOLS`, `CHOOSEROWS`, `TOCOL`, `TOROW`, `WRAPCOLS`, `WRAPROWS`, `EXPAND`, `TRIMRANGE`, `TEXTSPLIT`, `FREQUENCY`, `MMULT`, `MINVERSE`, `MUNIT`, `LINEST`, `LOGEST`, `TREND`, `GROWTH`, `MODE.MULT`, `RANDARRAY`, and `REGEXEXTRACT` are supported. One array holds at most 1,000,000 cells; larger results are `#NUM!`. A whole column or row is read up to the last populated cell of its sheet, which needs a source that is a Hash or implements `each_in`; without either it is `#NUM!`. `FILTER` accepts row or column masks and an optional empty-result fallback. `UNIQUE` compares rows by default or columns with `by_col`, and `exactly_once` keeps only rows or columns that occur once; its mode arguments accept logical values or `0`/`1`, and an empty result is `#CALC!`. Full spreadsheet dynamic-array semantics are not.
 
 `LET` names a value inside one formula, and `LAMBDA` makes a function that can be called in place, through a `LET` name, or by `MAP`, `REDUCE`, `SCAN`, `BYROW`, `BYCOL`, and `MAKEARRAY`:
 
@@ -82,6 +82,8 @@ Array support is a subset: rectangular constants, operators and single-value fun
 engine.set(total, "=LET(net,A1:A2,rate,0.1,SUM(MAP(net,LAMBDA(n,ROUND(n*(1+rate),0)))))")
 engine.value(total) # => 46
 ```
+
+These functions also accept the name of a registered function, as in `=BYROW(A1:C9,SUM)`.
 
 A defined name can hold a formula or a function, which may call itself:
 

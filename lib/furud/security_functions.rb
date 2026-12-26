@@ -56,6 +56,15 @@ module Furud
         periods = accrued_periods(start, settlement, first_interest, frequency!(frequency), basis!(basis))
         (par.nil? ? 1_000 : positive!(par)) * positive!(rate) / integer!(frequency) * periods
       end
+      register(registry, "ODDFPRICE", 8..9) do |settlement, maturity, issue, first_coupon, rate, yield_rate, redemption, frequency, basis = 0|
+        flows, accrued = odd_first(settlement, maturity, issue, first_coupon, rate, redemption, frequency, basis)
+        growth = 1 + not_negative!(yield_rate) / integer!(frequency)
+        flows.sum { |amount, periods| amount / growth**periods } - accrued
+      end
+      register(registry, "ODDFYIELD", 8..9) do |settlement, maturity, issue, first_coupon, rate, price, redemption, frequency, basis = 0|
+        flows, accrued = odd_first(settlement, maturity, issue, first_coupon, rate, redemption, frequency, basis)
+        yield_growth(flows, positive!(price) + accrued, not_negative!(rate) / integer!(frequency)) * integer!(frequency)
+      end
       register(registry, "ODDLPRICE", 7..8) do |settlement, maturity, last_interest, rate, yield_rate, redemption, frequency, basis = 0|
         full, accrued, left, coupon, redeemed = odd_last(settlement, maturity, last_interest, rate, redemption, frequency, basis)
         (redeemed + full * coupon) / (1 + left * not_negative!(yield_rate) / integer!(frequency)) - accrued * coupon
@@ -145,14 +154,17 @@ module Furud
       target = price + coupon * schedule.elapsed / schedule.days
       return ((coupon + redemption) / target - 1) / schedule.fraction * frequency if schedule.count == 1
 
-      flows = bond_flows(schedule, coupon, redemption)
-      growth = rate / frequency
+      yield_growth(bond_flows(schedule, coupon, redemption), target, rate / frequency) * frequency
+    end
+
+    # The yield of one coupon period at which the payments are worth the target.
+    def yield_growth(flows, target, growth)
       100.times do
         value = flows.sum { |amount, periods| amount / (1 + growth)**periods }
         slope = flows.sum { |amount, periods| -periods * amount / (1 + growth)**(periods + 1) }
         # A step never passes half the way to -100%, where the value has no meaning.
         following = [growth - (value - target) / slope, (growth - 1) / 2].max
-        return following * frequency if (following - growth).abs < 1e-14 * [1, growth.abs].max
+        return following if (following - growth).abs < 1e-14 * [1, growth.abs].max
 
         growth = following
       end
@@ -181,6 +193,21 @@ module Furud
         total += from == start && to == finish ? 1.0 : basis_days(from, to, basis) / period_days(start, finish, frequency, basis).to_f
       end
       total
+    end
+
+    # The payments with the coupon periods until each, and the interest accrued.
+    def odd_first(settlement, maturity, issue, first_coupon, rate, redemption, frequency, basis)
+      settlement, maturity, issue, first_coupon = [settlement, maturity, issue, first_coupon].map { |date| date_value(date) }
+      raise RangeError unless issue < settlement && settlement < first_coupon && first_coupon < maturity
+
+      schedule = coupons(settlement, maturity, frequency, basis)
+      flows = bond_flows(schedule, coupon = 100.0 * not_negative!(rate) / schedule.frequency, positive!(redemption))
+      months = 12 / schedule.frequency
+      odd = flows.each_index.find { |index| coupon_date(maturity, (index + 1 - schedule.count) * months) == first_coupon }
+      raise RangeError, "the first coupon is not a coupon date" unless odd
+
+      first, accrued = [first_coupon, settlement].map { |date| coupon * accrued_periods(issue, date, maturity, schedule.frequency, basis!(basis)) }
+      [[[first, flows[odd].last], *flows.drop(odd + 1)], accrued]
     end
 
     def odd_last(settlement, maturity, last_interest, rate, redemption, frequency, basis)

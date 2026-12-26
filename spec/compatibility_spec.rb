@@ -50,6 +50,8 @@ RSpec.describe "spreadsheet compatibility" do
       "=TEXTJOIN(\",\",FALSE,SCAN(,{1,2;3,4},LAMBDA(a,b,a+b)))" => ["1,3,6,10"],
       "=TEXTJOIN(\",\",FALSE,BYROW(A1:C2,LAMBDA(r,MAX(r))))" => ["3,6", grid], "=ROWS(BYROW(A1:C2,LAMBDA(r,MAX(r))))" => [2, grid],
       "=TEXTJOIN(\",\",FALSE,BYCOL(A1:C2,LAMBDA(c,SUM(c))))" => ["5,7,9", grid], "=COLUMNS(BYCOL(A1:C2,LAMBDA(c,SUM(c))))" => [3, grid],
+      "=TEXTJOIN(\",\",FALSE,BYROW(A1:C2,SUM))" => ["6,15", grid], "=TEXTJOIN(\",\",FALSE,BYCOL(A1:C2,_xleta.MAX))" => ["4,5,6", grid], "=REDUCE(\"x\",A1:C2,SUM)" => [21, grid],
+      "=TEXTJOIN(\",\",FALSE,MAP(A1:C1,A2:C2,power))" => ["1,32,729", grid], "=LET(max,LAMBDA(x,7),SUM(BYROW(A1:C2,max)))" => [14, grid], "=BYROW(A1:C2,UNKNOWN)" => ["#NAME?", grid], "=SUM" => ["#NAME?"],
       "=TEXTJOIN(\",\",FALSE,MAKEARRAY(2,3,LAMBDA(r,c,r*c)))" => ["1,2,3,2,4,6"], "=MAKEARRAY(0,3,LAMBDA(r,c,r))" => ["#NUM!"]
     }
 
@@ -130,6 +132,7 @@ RSpec.describe "spreadsheet compatibility" do
       list["CHOOSECOLS(A1:C2,1,-1,1)"] => ["1,3,1,4,6,4", grid], list["CHOOSECOLS(A1:C2,{3,1})"] => ["3,1,6,4", grid], "=CHOOSECOLS(A1:C2,4)" => ["#VALUE!", grid], "=CHOOSECOLS(A1:C2,0)" => ["#VALUE!", grid],
       list["CHOOSEROWS(A1:C2,-1)"] => ["4,5,6", grid], shape["CHOOSEROWS(A1:C2,2,1,2)"] => ["3x3", grid],
       list["TOCOL(A1:C2)"] => ["1,2,3,4,5,6", grid], list["TOCOL(A1:C2,0,TRUE)"] => ["1,4,2,5,3,6", grid], shape["TOROW(A1:C2)"] => ["1x6", grid], list["TOROW(A1:C3,1)"] => ["1,2,3,4,5,6", grid],
+      shape["TRIMRANGE(A1:F9)"] => ["2x3", grid], shape["TRIMRANGE(A1:F9,1,2)"] => ["9x3", grid], shape["TRIMRANGE(A1:F9,2,0)"] => ["2x6", grid], "=TRIMRANGE(E1:F9)" => ["#REF!", grid], "=TRIMRANGE(A1:F9,4)" => ["#VALUE!", grid],
       list["TOCOL({1,#N/A,3},3)"] => ["1,3"], "=TOCOL(A5:A6,1)" => ["#CALC!"],
       list["IFNA(WRAPROWS({1,2,3,4,5},2),0)"] => ["1,2,3,4,5,0"], list["WRAPROWS({1,2,3},2,\"x\")"] => ["1,2,3,x"], list["WRAPCOLS({1,2,3},2,\"x\")"] => ["1,3,2,x"], "=WRAPROWS({1,2;3,4},2)" => ["#VALUE!"], "=WRAPROWS({1,2},0)" => ["#NUM!"],
       list["EXPAND({1,2;3,4},3,3,\"-\")"] => ["1,2,-,3,4,-,-,-,-"], shape["EXPAND({1,2},,4)"] => ["1x4"], "=EXPAND({1,2;3,4},1,2)" => ["#VALUE!"], "=EXPAND(1,2000,2000)" => ["#NUM!"]

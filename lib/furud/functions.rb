@@ -44,7 +44,7 @@ module Furud
       STANDARDIZE T.DIST T.DIST.2T T.DIST.RT T.INV T.INV.2T TDIST TINV WEIBULL WEIBULL.DIST
       ACCRINT ACCRINTM ACOT ACOTH AMORDEGRC AMORLINC BESSELI BESSELJ BESSELK BESSELY COMPLEX COUPDAYBS COUPDAYS COUPDAYSNC COUPNCD
       COUPNUM COUPPCD DISC DURATION IMABS IMAGINARY IMARGUMENT IMCONJUGATE IMCOS IMCOSH IMCOT IMCSC IMCSCH IMDIV IMEXP IMLN IMLOG10
-      IMLOG2 IMPOWER IMREAL IMSEC IMSECH IMSIN IMSINH IMSQRT IMSUB IMTAN INTRATE MDURATION ODDLPRICE ODDLYIELD PRICE PRICEDISC PRICEMAT
+      IMLOG2 IMPOWER IMREAL IMSEC IMSECH IMSIN IMSINH IMSQRT IMSUB IMTAN INTRATE MDURATION ODDFPRICE ODDFYIELD ODDLPRICE ODDLYIELD PRICE PRICEDISC PRICEMAT
       RECEIVED TBILLEQ TBILLPRICE TBILLYIELD VALUETOTEXT VDB YIELD YIELDDISC YIELDMAT
       ERROR.TYPE ISBLANK ISERR ISERROR ISEVEN ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD ISTEXT N
     ].to_h { |name| [name, true] }.freeze
@@ -668,6 +668,12 @@ module Furud
           end
         end
       end
+      register(registry, "TRIMRANGE", 1..3) do |x, rows = 3, columns = 3|
+        lines = trim_blank(row_matrix(x), rows) { |row| row.all?(&:nil?) }
+        next ErrorValue.new(code: :ref) if lines.empty?
+
+        ArrayValue.new(rows: trim_blank(lines.transpose, columns) { |column| column.all?(&:nil?) }.transpose)
+      end
       register(registry, "TRANSPOSE", 1) { |x| ArrayValue.new(rows: matrix(x).transpose) }
       register(registry, "SEQUENCE", 1..4) do |rows, columns = 1, start = 1, step = 1|
         r = integer!(rows); c = integer!(columns)
@@ -1234,6 +1240,15 @@ module Furud
       else
         count.negative? ? items.first([items.length + count, 0].max) : items.drop(count)
       end
+    end
+
+    # Mode 1 drops the blank items before the others, 2 those after them, 3 both, and 0 none.
+    def trim_blank(items, mode, &blank)
+      mode = integer!(mode)
+      raise ArgumentError, "invalid trim mode" unless mode.between?(0, 3)
+
+      items = items.drop_while(&blank) if mode & 1 == 1
+      mode & 2 == 2 ? items.reverse.drop_while(&blank).reverse : items
     end
 
     def unique_key(cell)
