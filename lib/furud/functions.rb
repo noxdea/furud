@@ -644,6 +644,8 @@ module Furud
       register(registry, "COLUMN", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.left, ref.right).then { |rows| ArrayValue.new(rows: rows.transpose) } : ref.is_a?(Reference) ? ref.column : 1 }
       register(registry, "ROWS", 1) { |x| x.is_a?(Area) ? x.bottom - x.top + 1 : matrix(x).length }
       register(registry, "COLUMNS", 1) { |x| x.is_a?(Area) ? x.right - x.left + 1 : matrix(x).first&.length || 0 }
+      # Only the engine knows where these point.
+      %w[ANCHORARRAY SINGLE].each { |name| register(registry, name, 1) { |_ref| ErrorValue.new(code: :ref) } }
       register(registry, "AREAS", 1) { |x| x.is_a?(ArrayValue) ? 1 : ErrorValue.new(code: :value) }
       register(registry, "ISBLANK", 1) { |x| x.nil? }
       register(registry, "ISERR", 1) { |x| x.is_a?(ErrorValue) && x.code != :na }

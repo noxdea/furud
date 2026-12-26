@@ -244,6 +244,27 @@ RSpec.describe "spreadsheet compatibility" do
       expect((19..22).map { |row| engine.value(address("D#{row}")) }).to all(eq(Furud::ErrorValue.new(code: :ref)))
     end
 
+    it "joins, intersects, and narrows references" do
+      engine = Furud::Engine.new
+      (1..6).each { |row| engine.set(address("B#{row}"), row); engine.set(address("C#{row}"), row * 10) }
+      engine.set(address("E1"), "=SEQUENCE(B4)")
+      engine.define_name("total", Furud::Area.new(top: 1, left: 2, bottom: 6, right: 2))
+      { "=SUM(E1#)" => 10, "=ROWS(E1#)" => 4, "=SUM(B1#)" => :ref, "=SUM(B1:B4 A2:C2)" => 2, "=SUM(total A2:C3)" => 5, "=SUM(B1:B2 C1:C2)" => :null,
+        "=SUM((A1:B2,C1:C2))" => 33, "=LARGE((B1:B2,C1:C2),2)" => 10, "=RANK(B1,(B1,B3,B5))" => 3, "=AREAS((A1,B1:B2,C1))" => 3, "=(A1,B1)" => :value,
+        "=@B1:B12" => 5, "=@A2:C2" => :value, "=@SEQUENCE(3)" => 1, "=SUM((B1:B4 A2:C2,C1))%" => 0.12 }.each do |formula, expected|
+        engine.set(address("H5"), formula)
+        expect(engine.value(address("H5"))).to eq(expected.is_a?(Symbol) ? Furud::ErrorValue.new(code: expected) : expected), formula
+        expect(Furud::Formula.render(Furud::Formula.parse(formula))).to eq(formula)
+      end
+
+      engine.set(address("H5"), "=SUM(E1#)")
+      engine.set(address("B4"), 5)
+      expect(engine.value(address("H5"))).to eq(15)
+      engine.set(address("E3"), 1)
+      expect(engine.value(address("H5"))).to eq(Furud::ErrorValue.new(code: :spill))
+      ["=A1 1", "=Sheet2!A1$B$1", "=1#", "=SUM(1,(A1,2))", "=@", "=(1,2)"].each { |source| expect { Furud::Formula.parse(source) }.to raise_error(Furud::ParseError), source }
+    end
+
     it "uses the position of a reference without reading its cells" do
       engine = Furud::Engine.new
       { "A1" => "=ROW(A1)", "A2" => "=ROWS(A$1:A2)", "A3" => "=INDEX(A:A,ROW()-1)+10", "A4" => "=SUM(A$1:INDEX(A:A,ROW()-1))",

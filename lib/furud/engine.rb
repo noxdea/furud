@@ -5,6 +5,9 @@ require "set"
 module Furud
   class Engine
     REFERENCE_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF ISFORMULA FORMULATEXT CELL SHEET SHEETS].freeze
+    # These look at every cell of (A1:A3,C1) in turn, as the aggregates do.
+    UNION_FUNCTIONS = %w[LARGE SMALL RANK RANK.EQ RANK.AVG PERCENTILE PERCENTILE.INC PERCENTILE.EXC QUARTILE QUARTILE.INC QUARTILE.EXC
+                         PERCENTRANK PERCENTRANK.INC PERCENTRANK.EXC TRIMMEAN FREQUENCY TEXTJOIN CONCAT COUNTA].freeze
     SHEET_FUNCTIONS = %w[INDIRECT SHEET SHEETS].freeze
     # These only use where their arguments are, so a cell may pass itself, as in ROWS(A$1:A1).
     POSITION_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF SHEET SHEETS].freeze
@@ -468,6 +471,9 @@ module Furud
                when :span
                  area = span_area(node, origin)
                  area.is_a?(Area) ? range_from_area(area) : area
+               when :intersection
+                 area = shared_area(node, origin)
+                 area.is_a?(Area) ? read_reference(area) : area
                when :name then read_name(node.value, origin)
                when :array
                  ArrayValue.new(rows: node.children.map { |row| row.children.map { |child| evaluate(child, origin) } })
@@ -569,6 +575,15 @@ module Furud
         return entry.call(base ? range_from_area(area_of(base)) : evaluate(children.first, origin), *positions)
       when "CELL"
         return cell_information(children, origin)
+      when "ANCHORARRAY"
+        area = spilled_area(children.first, origin)
+        return area.is_a?(ErrorValue) ? area : read_reference(area)
+      when "SINGLE"
+        return implicit_cell(children.first, origin)
+      when "AREAS"
+        areas = children.first.type == :union ? children.first.children : children
+        targets = areas.map { |area| required_reference(area, origin) }
+        return targets.find { |target| target.is_a?(ErrorValue) } || targets.length
       when "LET"
         return evaluate_let(children, origin)
       when "LAMBDA"
@@ -578,6 +593,9 @@ module Furud
         return apply_lambda(name, children, origin)
       end
 
+      if children.any? { |child| child.type == :union } && Functions::AGGREGATES.include?(name)
+        children = children.flat_map { |child| child.type == :union ? child.children : [child] }
+      end
       args = children.map { |child| function_argument(child, name, origin) }
       if args.include?(nil) && (omitted = Functions::OMITTED[name])
         args = args.each_with_index.map { |value, index| children[index].type == :literal && value.nil? ? omitted[index] : value }
@@ -773,6 +791,8 @@ module Furud
     end
 
     def function_argument(child, name, origin)
+      return union_cells(child, origin) if child.type == :union && UNION_FUNCTIONS.include?(name)
+
       reference = resolve_reference(child, origin) if REFERENCE_FUNCTIONS.include?(name)
       return reference if reference
 
@@ -800,14 +820,16 @@ module Furud
 
     # Whether a node stands for cells, found without evaluating it.
     def refers?(node, origin)
+      return true if node.type == :intersection
       return !reference_argument(node, origin).nil? unless node.type == :call && !local_named(node.value)
 
-      node.value == "OFFSET" || node.value == "INDIRECT" || (node.value == "INDEX" && !node.children.empty? && refers?(node.children.first, origin))
+      %w[OFFSET ANCHORARRAY SINGLE].include?(node.value) || node.value == "INDIRECT" || (node.value == "INDEX" && !node.children.empty? && refers?(node.children.first, origin))
     end
 
     # Like reference_argument, but also evaluates the functions that return a reference.
     def resolve_reference(node, origin)
       return span_area(node, origin) if node.type == :span
+      return shared_area(node, origin) if node.type == :intersection
       return reference_argument(node, origin) unless node.type == :call && !local_named(node.value)
       return unless @functions[node.value]&.accepts?(node.children.length)
 
@@ -818,7 +840,59 @@ module Furud
       when "OFFSET" then offset_area(node, origin)
       when "INDEX" then index_area(node.children, origin)
       when "XLOOKUP" then lookup_area(node.children, origin)
+      when "ANCHORARRAY" then spilled_area(node.children.first, origin)
+      when "SINGLE" then implicit_reference(resolve_reference(node.children.first, origin), origin)
       end
+    end
+
+    def shared_area(node, origin)
+      first, last = node.children.map { |child| required_reference(child, origin) }
+      return first if first.is_a?(ErrorValue)
+      return last if last.is_a?(ErrorValue)
+
+      first, last = area_of(first), area_of(last)
+      top, left = [first.top, last.top].max, [first.left, last.left].max
+      bottom, right = [first.bottom, last.bottom].min, [first.right, last.right].min
+      return ErrorValue.new(code: :null) if first.sheet != last.sheet || top > bottom || left > right
+
+      Area.new(sheet: first.sheet, top: top, left: left, bottom: bottom, right: right)
+    end
+
+    def union_cells(node, origin)
+      areas = node.children.map { |child| required_reference(child, origin) }
+      values = areas.map { |area| area.is_a?(ErrorValue) ? area : range_from_area(area_of(area)) }
+      values.find { |value| value.is_a?(ErrorValue) } || ArrayValue.new(rows: values.flat_map(&:cells).zip)
+    end
+
+    # The array that the formula in a cell spills, which starts at that cell.
+    def spilled_area(node, origin)
+      anchor = required_reference(node, origin)
+      return anchor if anchor.is_a?(ErrorValue)
+      return ErrorValue.new(code: :ref) unless anchor.is_a?(Reference) && @formulas.key?(anchor)
+
+      value = read_cell(anchor)
+      cells = @spill_refs.fetch(anchor, [])
+      return value if value.is_a?(ErrorValue) && cells.empty?
+
+      Area.new(sheet: anchor.sheet, top: anchor.row, left: anchor.column, bottom: [anchor.row, *cells.map(&:row)].max, right: [anchor.column, *cells.map(&:column)].max)
+    end
+
+    # The cell of a range in the row or column of the formula, or the first value of an array.
+    def implicit_cell(node, origin)
+      target = resolve_reference(node, origin)
+      return Functions.first_cell(evaluate(node, origin)) unless target
+
+      target = implicit_reference(target, origin)
+      target.is_a?(ErrorValue) ? target : read_cell(target)
+    end
+
+    def implicit_reference(target, origin)
+      return target unless target.is_a?(Area)
+
+      row = target.top == target.bottom ? target.top : origin.row
+      column = target.left == target.right ? target.left : origin.column
+      cell = Reference.new(sheet: target.sheet, row: row, column: column)
+      target.include?(cell) ? cell : ErrorValue.new(code: :value)
     end
 
     # The reference, or the error of a node that gives none.

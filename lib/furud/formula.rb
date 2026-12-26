@@ -118,12 +118,18 @@ module Furud
           last = Node.new(type: :reference, value: last.value.with(sheet: nil))
         end
         "#{render_node(first, origin, 100)}:#{render_node(last, origin, 100)}"
+      when :intersection then node.children.map { |child| render_node(child, origin, 100) }.join(" ")
+      when :union then "(#{node.children.map { |child| render_node(child, origin) }.join(",")})"
       when :span then node.children.map { |child| render_node(child, origin, 100) }.join(":")
       when :name then node.value
       when :error then node.value.to_s
       when :array
         "{" + node.children.map { |row| row.children.map { |child| render_node(child, origin) }.join(",") }.join(";") + "}"
       when :call
+        operand = node.children.first if node.children.length == 1
+        return "@#{render_node(operand, origin, 100)}" if operand && node.value == "SINGLE"
+        return "#{render_node(operand, origin)}#" if node.value == "ANCHORARRAY" && %i[reference qualified_reference name].include?(operand&.type)
+
         "#{node.value}(#{node.children.map { |child| render_node(child, origin) }.join(",")})"
       when :invoke
         callee, *arguments = node.children
@@ -334,9 +340,9 @@ module Furud
       R1C1 = /R(?:\d+|\[-?\d+\])?C(?:\d+|\[-?\d+\])?#{BOUNDARY}/i
 
       # No other token starts with one of these.
-      OPERATOR = /<=|>=|<>|[+\-*\/^&%=<>:(),;{}]/
+      OPERATOR = /<=|>=|<>|[+\-*\/^&%=<>:(),;{}@]/
       PUNCTUATION = { "(" => :lparen, ")" => :rparen, "," => :separator, ";" => :row_separator,
-                      "{" => :lbrace, "}" => :rbrace, ":" => :colon }.freeze
+                      "{" => :lbrace, "}" => :rbrace, ":" => :colon, "@" => :at }.freeze
 
       def initialize(source, origin)
         @source = source
@@ -371,10 +377,12 @@ module Furud
         end
         type, value = reference_token(@origin.sheet)
         return Token.new(type, value, position) if type
-        if (raw = @scanner.scan(/#(?:DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|CYCLE!|SPILL!|CALC!)/i))
+        if (raw = @scanner.scan(/#(?:DIV\/0!|VALUE!|REF!|NAME\?|N\/A|NUM!|CYCLE!|SPILL!|CALC!|NULL!)/i))
           code = ERROR_CODES[raw.upcase]
           return Token.new(:error, ErrorValue.new(code: code), position)
         end
+        return Token.new(:hash, "#", position) if @scanner.skip(/#/)
+
         if @scanner.scan(/"/)
           value = +""
           until @scanner.eos?
@@ -447,11 +455,14 @@ module Furud
     end
 
     class Parser
-      REFERENCE_CALLS = %w[INDEX INDIRECT OFFSET XLOOKUP].freeze
+      REFERENCE_CALLS = %w[ANCHORARRAY INDEX INDIRECT OFFSET XLOOKUP].freeze
+      REFERENCE_NODES = %i[reference qualified_reference range span union intersection name error].freeze
+      REFERENCE_TOKENS = %i[reference qualified_reference whole_range qualified_whole_range identifier error].freeze
 
       def initialize(source, origin:)
         @origin = origin
         source = source.sub(/\A\s*=/, "")
+        @source = source
         @tokens = Lexer.new(source, origin).tokens
         @index = 0
       end
@@ -486,11 +497,27 @@ module Furud
       end
 
       def postfix
-        node = primary
+        node = range
+        # A space between two references gives the cells they share.
+        while REFERENCE_TOKENS.include?(current.type) && reference?(node) && @source.byteslice(current.position - 1).match?(/\s/)
+          position = current.position
+          other = range
+          raise ParseError, "expected a reference at #{position}" unless reference?(other)
+
+          node = Node.new(type: :intersection, children: [node, other])
+        end
+        node = Node.new(type: :postfix, value: "%", children: [node]) while accept_operator("%")
+        node
+      end
+
+      def range
+        return Node.new(type: :call, value: "SINGLE", children: [range]) if current.type == :at && advance
+
+        node = anchored
         if current.type == :colon
           first = endpoint(node, advance.position)
           position = current.position
-          last = endpoint(primary, position)
+          last = endpoint(anchored, position)
           if cell?(first) && cell?(last)
             last = Node.new(type: :reference, value: last.value.with(sheet: first.value.sheet)) if first.type == :qualified_reference && last.type == :reference
             node = Node.new(type: :range, value: nil, children: [first, last])
@@ -499,8 +526,17 @@ module Furud
             node = Node.new(type: :span, children: [first, last])
           end
         end
-        node = Node.new(type: :postfix, value: "%", children: [node]) while accept_operator("%")
         node
+      end
+
+      # A1# is the whole array that the formula in A1 spills.
+      def anchored
+        node = primary
+        return node unless current.type == :hash
+        raise ParseError, "expected a cell reference before # at #{current.position}" unless cell?(node) || node.type == :name
+
+        advance
+        Node.new(type: :call, value: "ANCHORARRAY", children: [node])
       end
 
       def primary
@@ -521,6 +557,15 @@ module Furud
         when :identifier then identifier(token)
         when :lparen
           node = expression
+          if current.type == :separator && reference?(node)
+            nodes = [node]
+            while current.type == :separator
+              position = advance.position
+              nodes << expression
+              raise ParseError, "expected a reference after #{position}" unless reference?(nodes.last)
+            end
+            node = Node.new(type: :union, children: nodes)
+          end
           expect(:rparen)
           node
         when :lbrace then array_literal
@@ -534,6 +579,7 @@ module Furud
         raise ParseError, "range endpoint must be a cell reference at #{position}"
       end
 
+      def reference?(node) = REFERENCE_NODES.include?(node.type) || (node.type == :call && (node.value == "SINGLE" || REFERENCE_CALLS.include?(node.value)))
       def cell?(node) = node.type == :reference || node.type == :qualified_reference
 
       def identifier(token)

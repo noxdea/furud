@@ -22,6 +22,7 @@
 - Map the functions that take a range over an array of criteria, keys, or positions, as in `=SUMPRODUCT(1/COUNTIF(A1:A9,A1:A9))`, `=SUM(LARGE(A1:A9,{1,2,3}))`, or `=VLOOKUP(A1,CHOOSE({1,2},C1:C9,B1:B9),2,FALSE)`. They were `#VALUE!` or `#N/A`.
 - Use the default of an argument that is left out before another, as in `=SORT(A1:A9,,-1)`, and count one as zero in `COUNT`, `MAX`, `AND`, and similar functions.
 - Accept ranges in `GCD`, `LCM`, and `MULTINOMIAL`.
+- Accept `A1#`, `@A1:A9`, and the intersection `A1:C3 B2:D4` and union `(A1:A3,C1)` of references. They did not parse. An empty intersection is the new error `#NULL!`.
 - Format fractions, such as `# ?/?` and `# ?/8`.
 - Accept the name of a function in place of a `LAMBDA`, as in `=BYROW(A1:C9,SUM)`.
 - Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.

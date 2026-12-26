@@ -28,7 +28,7 @@ module Furud
 
   ERROR_CODES = { div0: "#DIV/0!", value: "#VALUE!", ref: "#REF!", name: "#NAME?",
                   na: "#N/A", num: "#NUM!", cycle: "#CYCLE!", spill: "#SPILL!",
-                  calc: "#CALC!" }.freeze
+                  calc: "#CALC!", null: "#NULL!" }.freeze
   ErrorValue = Data.define(:code) do
     def initialize(code:)
       super(code: code.to_sym)
