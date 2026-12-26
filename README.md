@@ -60,7 +60,7 @@ The parser supports A1 and R1C1 cell references, absolute and relative markers, 
 
 ## Calculation and functions
 
-The default registry contains 406 functions across arithmetic, statistics and probability distributions, regression, matrices, logic, text and regular expressions, dates, lookup/information, number bases and units, and basic finance. It is extensible:
+The default registry contains 468 functions across arithmetic, statistics and probability distributions, regression, matrices, logic, text and regular expressions, dates, lookup/information, number bases and units, complex numbers, Bessel functions, bonds and other securities, and finance. It is extensible:
 
 ```ruby
 functions = Furud::Functions.standard
