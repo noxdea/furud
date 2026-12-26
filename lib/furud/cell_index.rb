@@ -6,22 +6,31 @@ module Furud
   class CellIndex
     def initialize
       @sheets = {}
+      # How many cells each column of a sheet has, to pass over empty columns without a look at the rows.
+      @columns = Hash.new { |columns, sheet| columns[sheet] = Hash.new(0) }
     end
 
     def add(reference)
-      ((@sheets[reference.sheet] ||= {})[reference.row] ||= {})[reference.column] = reference
+      cells = (@sheets[reference.sheet] ||= {})[reference.row] ||= {}
+      @columns[reference.sheet][reference.column] += 1 unless cells.key?(reference.column)
+      cells[reference.column] = reference
     end
 
     def delete(reference)
       rows = @sheets[reference.sheet]
       cells = rows && rows[reference.row] or return
-      cells.delete(reference.column)
+      return unless cells.delete(reference.column)
+
+      columns = @columns[reference.sheet]
+      columns.delete(reference.column) if (columns[reference.column] -= 1).zero?
       rows.delete(reference.row) if cells.empty?
     end
 
     def each_in(area)
-      sheets = area.sheet.nil? ? @sheets.values : [@sheets[area.sheet]].compact
-      sheets.each do |rows|
+      sheets = area.sheet.nil? ? @sheets : @sheets.slice(area.sheet)
+      sheets.each do |sheet, rows|
+        next unless @columns[sheet].any? { |column, _| column.between?(area.left, area.right) }
+
         select(rows, area.top, area.bottom) do |cells|
           select(cells, area.left, area.right) { |reference| yield reference }
         end
@@ -47,7 +56,8 @@ module Furud
   end
 
   # Finds the areas that contain a cell. Small areas are filed under each grid
-  # tile they touch; the few areas too large for that are scanned.
+  # tile they touch; the few areas too large for that are scanned. Those over
+  # the same columns stay together, so that other columns can skip them at once.
   class AreaIndex
     TILE_ROWS = 64
     TILE_COLUMNS = 16
@@ -63,7 +73,7 @@ module Furud
       owners = @owners[area]
       unless owners
         owners = @owners[area] = {}
-        buckets(area).each { |bucket| bucket[area] = owners }
+        buckets(area).each { |bucket| (bucket[area.left..area.right] ||= {})[area] = owners }
       end
       owners[owner] = true
     end
@@ -74,7 +84,11 @@ module Furud
       return unless owners.empty?
 
       @owners.delete(area)
-      buckets(area).each { |bucket| bucket.delete(area) }
+      columns = area.left..area.right
+      buckets(area).each do |bucket|
+        bucket[columns].delete(area)
+        bucket.delete(columns) if bucket[columns].empty?
+      end
     end
 
     def clear
@@ -89,7 +103,11 @@ module Furud
 
       [reference.sheet, nil].uniq.each do |sheet|
         [@large[sheet], @tiles[[sheet, reference.row / TILE_ROWS, reference.column / TILE_COLUMNS]]].each do |bucket|
-          bucket&.each { |area, owners| yield area, owners.each_key if area.include?(reference) }
+          bucket&.each do |columns, areas|
+            next unless columns.cover?(reference.column)
+
+            areas.each { |area, owners| yield area, owners.each_key if area.include?(reference) }
+          end
         end
       end
     end

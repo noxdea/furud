@@ -17,6 +17,9 @@
   - `VDB`, `AMORLINC`, `AMORDEGRC`, `ACOT`, `ACOTH`, `PERCENTOF`, `TRIMRANGE`, `ARRAYTOTEXT`, and `VALUETOTEXT`.
 - Accept the name of a function in place of a `LAMBDA`, as in `=BYROW(A1:C9,SUM)`.
 - Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.
+- Read a range that grows from row to row, such as `=SUM(A$1:A9)`, only once, and keep the results of a range that several formulas summarize. 4,000 running totals take 0.2 instead of 11 seconds, and an edit above them 0.01 instead of 1.2 seconds.
+- Give an error to every formula that reads a loop which iteration did not settle. Some read its last number.
+- Give `#REF!` instead of raising `NoMethodError` when the range of a `COUNTBLANK` is deleted.
 - Give a result instead of `#VALUE!` in most searches of a range that holds text with a broken encoding.
 - Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.
 

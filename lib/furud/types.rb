@@ -59,10 +59,12 @@ module Furud
   end
 
   ArrayValue = Data.define(:rows) do
-    def initialize(rows:)
-      rows = rows.map { |row| row.dup.freeze }.freeze
-      raise ArgumentError, "array must not be empty" if rows.empty? || rows.any?(&:empty?)
-      raise ArgumentError, "array rows must have equal length" unless rows.map(&:length).uniq.one?
+    # Rows that come from other arrays of one width need no check.
+    def initialize(rows:, checked: false)
+      rows = rows.map { |row| row.dup.freeze } unless checked
+      rows = rows.freeze
+      raise ArgumentError, "array must not be empty" if rows.empty? || (!checked && rows.any?(&:empty?))
+      raise ArgumentError, "array rows must have equal length" unless checked || rows.map(&:length).uniq.one?
 
       # What is derived from the rows, which never change.
       @derived = {}
@@ -77,6 +79,21 @@ module Furud
     def cells = @derived[:cells] ||= rows.flatten(1).freeze
     def first_column = width == 1 ? self : @derived[:first_column] ||= self.class.new(rows: rows.map { |row| row.first(1) })
     def first_row = height == 1 ? self : @derived[:first_row] ||= self.class.new(rows: rows.first(1))
+    # The numbers of the cells, which aggregates read.
+    def numbers = @derived[:numbers] ||= cells.filter_map { |cell| Functions.number!(cell) if Functions.numeric?(cell) }.freeze
+    def error = @derived.fetch(:error) { @derived[:error] = cells.find { |cell| cell.is_a?(ErrorValue) } }
+    def result_of(entry) = (@derived[:results] ||= {}.compare_by_identity).fetch(entry) { |key| @derived[:results][key] = yield }
+
+    # The array with more rows below, which keeps what is known about these ones.
+    def followed_by(other)
+      whole = self.class.new(rows: rows + other.rows, checked: true)
+      whole.derived[:numbers] = (numbers + other.numbers).freeze if derived.key?(:numbers)
+      whole.derived[:error] = error || other.error if derived.key?(:error)
+      whole
+    end
+
+    protected attr_reader :derived
+
     def lookup_index = @derived[:lookup_index] ||= LookupIndex.new(cells)
   end
 end

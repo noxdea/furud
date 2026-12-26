@@ -53,7 +53,17 @@ module Furud
       def call(*args)
         return ErrorValue.new(code: :value) unless arity_match?(args.length)
         return Functions.broadcast(args) { |*cells| call(*cells) } if ELEMENTWISE[name] && args.any?(ArrayValue)
+        # Every row of a table may summarize the same range.
+        return args.first.result_of(self) { calculate(args) } if args.length == 1 && AGGREGATES[name] && !volatile && args.first.is_a?(ArrayValue)
 
+        calculate(args)
+      end
+
+      def accepts?(count) = arity_match?(count)
+
+      private
+
+      def calculate(args)
         unless ERROR_HANDLERS.include?(name)
           error = ARRAY_ERROR_HANDLERS.include?(name) ? args.find { |value| value.is_a?(ErrorValue) } : Functions.first_error(args)
           return error if error
@@ -67,10 +77,6 @@ module Furud
       rescue ArgumentError, TypeError, IndexError, EncodingError
         ErrorValue.new(code: :value)
       end
-
-      def accepts?(count) = arity_match?(count)
-
-      private
 
       def arity_match?(count)
         case arity
@@ -125,9 +131,9 @@ module Furud
       values.each do |value|
         case value
         when ErrorValue then return value
-        when ArrayValue, Array
-          rows = value.is_a?(ArrayValue) ? value.rows : value
-          error = first_error(rows)
+        when ArrayValue then return value.error if value.error
+        when Array
+          error = first_error(value)
           return error if error
         end
       end
@@ -838,7 +844,9 @@ module Furud
     # Text and logicals count as numbers only when passed directly, never inside an array.
     def numeric_values(values)
       values.each_with_object([]) do |value, numbers|
-        if array?(value)
+        if value.is_a?(ArrayValue)
+          numbers.concat(value.numbers)
+        elsif array?(value)
           flatten([value]).each { |cell| numbers << number!(cell) if numeric?(cell) }
         elsif !value.nil?
           numbers << number!(value)

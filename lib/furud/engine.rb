@@ -11,6 +11,8 @@ module Furud
     MAX_LAMBDA_WORK = 10_000_000
     # Functions of one formula that may be running at once, so that one calling itself cannot use up the stack.
     MAX_LAMBDA_DEPTH = 200
+    # Ranges kept so that a longer one, as in SUM(A$1:A9), only reads the rows below them.
+    MAX_GROWING_RANGES = 16
 
     # Unwinds to the first visit of the cell read again. Every cell on the way is in
     # the loop, even if a function such as COUNTIF or IFERROR would hide the error.
@@ -70,6 +72,7 @@ module Furud
       @unsettled = Set.new
       @scope = nil
       @range_cache = {}
+      @growing_ranges = {}
       @extents = {}
     end
 
@@ -271,6 +274,7 @@ module Furud
 
     def clear_range_cache
       @range_cache.clear
+      @growing_ranges.clear
       @extents.clear
     end
 
@@ -528,10 +532,10 @@ module Furud
       when "ISFORMULA"
         return @formulas.key?(args.first)
       when "COUNTBLANK"
+        count = entry.call(*args)
         area = reference_argument(children.first, origin)
         # Reading a whole column stops at the last used row; the rest is blank.
-        unread = area.is_a?(Area) ? cell_count(area) - args.first.height * args.first.width : 0
-        return entry.call(*args) + unread
+        return count.is_a?(ErrorValue) || !area.is_a?(Area) ? count : count + cell_count(area) - args.first.height * args.first.width
       end
       entry.call(*args)
     end
@@ -737,8 +741,22 @@ module Furud
       return @range_cache[area] if @range_cache.key?(area)
 
       shared = @range_dependents.shared?(area)
-      value = read_area(area)
+      value = extended_range(area)
       @range_cache[area] = value if shared
+      value
+    end
+
+    def extended_range(area)
+      return read_area(area) if area.top == area.bottom || cell_count(area) > Functions::MAX_CELLS
+
+      key = [area.sheet, area.top, area.left, area.right]
+      bottom, read = @growing_ranges[key]
+      below = read_area(area.with(top: bottom + 1)) if read && bottom < area.bottom
+      # Reading may evaluate a formula that spills into the rows above, which forgets them.
+      value = below && @growing_ranges.key?(key) ? read.followed_by(below) : read_area(area)
+      @growing_ranges.delete(key)
+      @growing_ranges.shift if @growing_ranges.length >= MAX_GROWING_RANGES
+      @growing_ranges[key] = [area.bottom, value]
       value
     end
 
@@ -978,6 +996,7 @@ module Furud
         break if converged
       end
       cycle.each { |reference| store_value(reference, ErrorValue.new(code: :cycle)) } unless converged
+      clear_range_cache
     end
 
     def adjust_cells(type, sheet, at, count)
