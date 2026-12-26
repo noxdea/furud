@@ -526,27 +526,32 @@ module Furud
         catch_error = value.is_a?(ErrorValue) && (name == "IFERROR" || value.code == :na)
         return catch_error ? evaluate(children[1], origin) : value
       when "IFS"
-        children.each_slice(2) do |condition_node, result_node|
+        children.each_slice(2).with_index do |(condition_node, result_node), index|
           return ErrorValue.new(code: :value) unless result_node
           condition = evaluate(condition_node, origin)
           return condition if condition.is_a?(ErrorValue)
+          return entry.call(condition, *children.drop(index * 2 + 1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
           return evaluate(result_node, origin) if Functions.truthy?(condition)
         end
         return ErrorValue.new(code: :na)
       when "SWITCH"
         value = evaluate(children[0], origin)
         return value if value.is_a?(ErrorValue)
+        return entry.call(value, *children.drop(1).map { |child| evaluate(child, origin) }) if value.is_a?(ArrayValue)
 
-        children.drop(1).each_slice(2) do |match_node, result_node|
+        children.drop(1).each_slice(2).with_index do |(match_node, result_node), index|
           return evaluate(match_node, origin) unless result_node
           match = evaluate(match_node, origin)
           return match if match.is_a?(ErrorValue)
+          return entry.call(value, match, *children.drop(index * 2 + 2).map { |child| evaluate(child, origin) }) if match.is_a?(ArrayValue)
+
           return evaluate(result_node, origin) if Functions.compare(value, match).zero?
         end
         return ErrorValue.new(code: :na)
       when "CHOOSE"
         index = evaluate(children[0], origin)
         return index if index.is_a?(ErrorValue)
+        return entry.call(index, *children.drop(1).map { |child| evaluate(child, origin) }) if index.is_a?(ArrayValue)
 
         index = Functions.integer!(index)
         return index.between?(1, children.length - 1) ? evaluate(children[index], origin) : ErrorValue.new(code: :value)
@@ -555,8 +560,13 @@ module Furud
       when "OFFSET"
         return read_reference(offset_area(node, origin))
       when "INDEX"
-        area = index_area(children, origin)
-        return read_reference(area) if area
+        base = resolve_reference(children.first, origin)
+        return base if base.is_a?(ErrorValue)
+
+        positions = children.drop(1).map { |child| evaluate(child, origin) }
+        return read_reference(indexed_area(area_of(base), positions)) if base && positions.none?(ArrayValue)
+
+        return entry.call(base ? range_from_area(area_of(base)) : evaluate(children.first, origin), *positions)
       when "CELL"
         return cell_information(children, origin)
       when "LET"
@@ -569,6 +579,9 @@ module Furud
       end
 
       args = children.map { |child| function_argument(child, name, origin) }
+      if args.include?(nil) && (omitted = Functions::OMITTED[name])
+        args = args.each_with_index.map { |value, index| children[index].type == :literal && value.nil? ? omitted[index] : value }
+      end
       args = [origin] if args.empty? && %w[ROW COLUMN SHEET].include?(name)
       case name
       when "FORMULATEXT"
@@ -843,13 +856,16 @@ module Furud
       base = resolve_reference(children.first, origin)
       return base unless base.is_a?(Reference) || base.is_a?(Area)
 
-      base = area_of(base)
+      positions = children.drop(1).map { |child| evaluate(child, origin) }
+      indexed_area(area_of(base), positions) if positions.none?(ArrayValue)
+    end
+
+    def indexed_area(base, positions)
       height, width = base.bottom - base.top + 1, base.right - base.left + 1
-      positions = children[1, 2].map { |child| evaluate(child, origin) }
       error = positions.find { |position| position.is_a?(ErrorValue) }
       return error if error
 
-      row, column = positions.map { |position| Functions.integer!(position) }
+      row, column = positions.first(2).map { |position| Functions.integer!(position) }
       row, column = 1, row if column.nil? && height == 1
       column ||= 1
       return ErrorValue.new(code: :value) if row.negative? || column.negative?
@@ -867,6 +883,7 @@ module Furud
       lookup, array, match_mode, search_mode = children.values_at(0, 1, 4, 5).map { |child| evaluate(child, origin) if child }
       position = @functions["XMATCH"].call(lookup, array, match_mode || 0, search_mode || 1)
       return position if position.is_a?(ErrorValue)
+      return if position.is_a?(ArrayValue)
 
       result = area_of(result)
       across = Functions.row_matrix(array).length == 1 && Functions.row_matrix(array).first.length > 1

@@ -402,6 +402,23 @@ RSpec.describe "spreadsheet compatibility" do
               "=COLUMNS(UNIQUE({\"a\",\"A\",1,1},TRUE))" => 2
   end
 
+  describe "arrays and omitted arguments" do
+    it "gives what other spreadsheets give" do
+      engine = Furud::Engine.new
+      %w[x y x y x z].each.with_index(1) { |text, row| [text, row, row * 10].each.with_index(1) { |value, column| engine.set(Furud::Reference.new(row: row, column: column), value) } }
+      { "=SUMPRODUCT(1/COUNTIF(A1:A6,A1:A6))" => 3, '=SUM(SUMIFS(C1:C6,A1:A6,{"x","y"},B1:B6,{">2";"<=2"}))' => 150, "=SUM(LARGE(C1:C6,{1,2,3}))" => 150,
+        "=SUM(RANK(C1:C6,C1:C6))" => 21, '=COUNT(MATCH(A1:A6,{"x","z"},0))' => 4, '=SUM(VLOOKUP({"x","y"},A1:C6,{2;3},FALSE))' => 33, '=SUM(XLOOKUP({"x","y"},A1:A6,C1:C6))' => 30,
+        "=SUM(INDEX(C1:C6,{1,3}))" => 40, "=VLOOKUP(20,CHOOSE({1,2},C1:C6,A1:A6),2,FALSE)" => "y", "=SUM(IFS(B1:B6>4,1,B1:B6>2,10,TRUE,0))" => 22,
+        '=SUM(SWITCH(A1:A6,"x",1,"y",10,0))' => 23, "=SUM(IFERROR(IFS(B1:B6>3,1/0,TRUE,1),0))" => 3, "=GCD(C1:C6)" => 10, "=LCM(B1:B9)" => 60,
+        "=INDEX(SORT(A1:C6,,-1),1,1)" => "z", "=SUM(SEQUENCE(3,,,2))" => 9, "=ROWS(UNIQUE(A1:A6,,TRUE))" => 1, '=TEXTAFTER("a-b-c","-",,1)' => "b-c",
+        '=ADDRESS(1,1,,,"S")' => "S!$A$1", '=MATCH("y",A1:A6,)' => 2, "=COUNT(1,,2)" => 3, "=MAX(-1,)" => 0, "=AND(TRUE,)" => false }.each do |formula, expected|
+        engine.set(Furud::Reference.new(row: 10, column: 8), formula)
+        value = engine.value(Furud::Reference.new(row: 10, column: 8))
+        expect(value).to(expected.is_a?(Integer) ? be_within(1e-9).of(expected) : eq(expected), formula)
+      end
+    end
+  end
+
   describe "recalculation" do
     it "evaluates a long dependency chain regardless of its direction" do
       engine = Furud::Engine.new
@@ -526,6 +543,13 @@ RSpec.describe "spreadsheet compatibility" do
   end
 
   describe Furud::Format do
+    it "renders fractions" do
+      { [1.5, "# ?/?"] => "1 1/2", [0.25, "# ?/?"] => " 1/4", [1.25, "# ??/??"] => "1  1/4 ", [2, "# ?/?"] => "2    ", [0.999, "# ?/?"] => "1    ",
+        [1.5, "?/?"] => "3/2", [0, "?/?"] => "0/1", [1.3, "# ?/10"] => "1 3/10", [Math::PI, "# ???/???"] => "3  16/113", [-1.5, "# ?/?;(# ?/?)"] => "(1 1/2)" }.each do |(value, pattern), text|
+        expect(described_class.apply(value, described_class.parse(pattern)).first).to eq(text), "#{value} as #{pattern}"
+      end
+    end
+
     it "renders numbers, dates, durations, and text the way Excel displays them" do
       cases = [
         [5, "000", "005"], [5551234, "000-0000", "555-1234"], [12_345_678_901, "(000) 000-0000", "(1234) 567-8901"], [5, '0 "items"', "5 items"],

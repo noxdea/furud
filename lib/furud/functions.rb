@@ -14,7 +14,7 @@ module Furud
                    LARGE SMALL PERCENTILE.INC QUARTILE.INC PERCENTILE.EXC QUARTILE.EXC].freeze
 
     # Receive every error argument and decide themselves what to do with it.
-    ERROR_HANDLERS = %w[IF IFERROR IFNA FILTER ISBLANK ISERR ISERROR ISNA ISNUMBER ISTEXT ISNONTEXT ISLOGICAL
+    ERROR_HANDLERS = %w[CHOOSE IF IFS SWITCH IFERROR IFNA FILTER ISBLANK ISERR ISERROR ISNA ISNUMBER ISTEXT ISNONTEXT ISLOGICAL
                         ISREF ISFORMULA ERROR.TYPE TYPE COUNT COUNTA XLOOKUP].freeze
     # Propagate an error passed directly, but look past errors inside an array.
     ARRAY_ERROR_HANDLERS = %w[COUNTIF COUNTIFS SUMIF SUMIFS AVERAGEIF AVERAGEIFS MAXIFS MINIFS COUNTBLANK
@@ -47,12 +47,37 @@ module Furud
       IMLOG2 IMPOWER IMREAL IMSEC IMSECH IMSIN IMSINH IMSQRT IMSUB IMTAN INTRATE MDURATION ODDFPRICE ODDFYIELD ODDLPRICE ODDLYIELD PRICE PRICEDISC PRICEMAT
       RECEIVED TBILLEQ TBILLPRICE TBILLYIELD VALUETOTEXT VDB YIELD YIELDDISC YIELDMAT
       ERROR.TYPE ISBLANK ISERR ISERROR ISEVEN ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD ISTEXT N
+      ADDRESS DB DDB EFFECT FV HYPERLINK IPMT NOMINAL NPER PDURATION PMT PPMT PV RANDBETWEEN RATE RRI SLN SYD
     ].to_h { |name| [name, true] }.freeze
+    # Which arguments of a function that also takes a range are scalars, so that an array maps over them.
+    SCALAR_POSITIONS = {
+      %w[COUNTIF SUMIF AVERAGEIF LARGE SMALL PERCENTILE PERCENTILE.INC PERCENTILE.EXC QUARTILE QUARTILE.INC QUARTILE.EXC TRIMMEAN] => [1],
+      %w[COUNTIFS] => 1.step(254, 2), %w[SUMIFS AVERAGEIFS MAXIFS MINIFS] => 2.step(254, 2),
+      %w[PERCENTRANK PERCENTRANK.INC PERCENTRANK.EXC Z.TEST ZTEST INDEX] => [1, 2], %w[PROB] => [2, 3],
+      %w[RANK RANK.EQ RANK.AVG MATCH] => [0, 2], %w[XMATCH VLOOKUP HLOOKUP] => [0, 2, 3], %w[XLOOKUP] => [0, 4, 5],
+      %w[LOOKUP FORECAST FORECAST.LINEAR CHOOSE] => [0], %w[WORKDAY WORKDAY.INTL NETWORKDAYS NETWORKDAYS.INTL] => [0, 1],
+      %w[IFS] => 0.step(254, 2), %w[SWITCH] => [0, *1.step(253, 2)]
+    }.flat_map { |names, positions| names.map { |name| [name, positions.to_a.freeze] } }.to_h.freeze
+    # Pick one of their arguments for each cell, so all of them map together.
+    CHOICES = %w[CHOOSE IFS SWITCH].freeze
+    # What an argument stands for when it is left out between two commas, where that is not a blank.
+    OMITTED = {
+      "SORT" => { 1 => 1, 2 => 1 }, "SORTBY" => 2.step(254, 2).to_h { |position| [position, 1] },
+      "SEQUENCE" => { 0 => 1, 1 => 1, 2 => 1, 3 => 1 }, "RANDARRAY" => { 0 => 1, 1 => 1, 2 => 0, 3 => 1 },
+      "TEXTBEFORE" => { 2 => 1 }, "TEXTAFTER" => { 2 => 1 }, "XMATCH" => { 3 => 1 }, "XLOOKUP" => { 5 => 1 },
+      "ADDRESS" => { 2 => 1, 3 => true },
+      **%w[AND AVERAGE AVERAGEA COUNT COUNTA MAX MAXA MIN MINA].to_h { |name| [name, Hash.new(0).freeze] }
+    }.freeze
 
     Entry = Struct.new(:name, :arity, :volatile, :implementation, keyword_init: true) do
       def call(*args)
         return ErrorValue.new(code: :value) unless arity_match?(args.length)
-        return Functions.broadcast(args) { |*cells| call(*cells) } if ELEMENTWISE[name] && args.any?(ArrayValue)
+        if args.any?(ArrayValue)
+          return Functions.broadcast(args) { |*cells| call(*cells) } if ELEMENTWISE[name]
+
+          positions = SCALAR_POSITIONS[name]&.select { |position| args[position].is_a?(ArrayValue) }
+          return map_over(CHOICES.include?(name) ? args.each_index.to_a : positions, args) if positions&.any?
+        end
         # Every row of a table may summarize the same range.
         return args.first.result_of(self) { calculate(args) } if args.length == 1 && AGGREGATES[name] && !volatile && args.first.is_a?(ArrayValue)
 
@@ -62,6 +87,13 @@ module Furud
       def accepts?(count) = arity_match?(count)
 
       private
+
+      def map_over(positions, args)
+        Functions.broadcast(args.values_at(*positions)) do |*cells|
+          replaced = positions.zip(cells).to_h
+          Functions.first_cell(call(*args.each_with_index.map { |value, index| replaced.fetch(index, value) }))
+        end
+      end
 
       def calculate(args)
         unless ERROR_HANDLERS.include?(name)
@@ -235,9 +267,9 @@ module Furud
       end
       register(registry, "COMBIN", 2) { |n, k| choose(integer!(n), integer!(k)) }
       register(registry, "COMBINA", 2) { |n, k| choose(integer!(n) + integer!(k) - 1, integer!(k)) }
-      register(registry, "MULTINOMIAL", 1..100) { |*xs| factorial(xs.sum { |x| integer!(x) }) / xs.reduce(1) { |p, x| p * factorial(integer!(x)) } }
-      register(registry, "GCD", 1..255) { |*xs| xs.map { |x| integer!(x).abs }.reduce(0, :gcd) }
-      register(registry, "LCM", 1..255) { |*xs| xs.map { |x| integer!(x).abs }.reduce(1) { |a, b| a.zero? || b.zero? ? 0 : a.lcm(b) } }
+      register(registry, "MULTINOMIAL", 1..100) { |*xs| xs = flatten(xs).compact; factorial(xs.sum { |x| integer!(x) }) / xs.reduce(1) { |p, x| p * factorial(integer!(x)) } }
+      register(registry, "GCD", 1..255) { |*xs| flatten(xs).compact.map { |x| integer!(x).abs }.reduce(0, :gcd) }
+      register(registry, "LCM", 1..255) { |*xs| flatten(xs).compact.map { |x| integer!(x).abs }.reduce(1) { |a, b| a.zero? || b.zero? ? 0 : a.lcm(b) } }
       register(registry, "PRODUCT", 1..255) { |*xs| numeric_values(xs).then { |values| values.empty? ? 0 : values.reduce(:*) } }
       register(registry, "SUM", 0..255) { |*xs| numeric_values(xs).sum }
       register(registry, "SUMSQ", 1..255) { |*xs| numeric_values(xs).sum { |x| x * x } }
@@ -359,11 +391,15 @@ module Furud
       register(registry, "IFERROR", 2) { |x, fallback| x.is_a?(ErrorValue) ? fallback : x }
       register(registry, "IFNA", 2) { |x, fallback| x.is_a?(ErrorValue) && x.code == :na ? fallback : x }
       register(registry, "IFS", 2..255) do |*xs|
-        pair = xs.each_slice(2).find { |test, _| truthy?(test) }
-        pair ? pair[1] : ErrorValue.new(code: :na)
+        test, result = xs.each_slice(2).find { |test, _| test.is_a?(ErrorValue) || truthy?(test) }
+        test.is_a?(ErrorValue) ? test : test.nil? ? ErrorValue.new(code: :na) : result
       end
       register(registry, "SWITCH", 3..255) do |value, *xs|
-        match = xs.each_slice(2).find { |pair| pair.length == 2 && compare(value, pair.first).zero? }
+        next value if value.is_a?(ErrorValue)
+
+        match = xs.each_slice(2).find { |pair| pair.length == 2 && (pair.first.is_a?(ErrorValue) || compare(value, pair.first).zero?) }
+        next match.first if match&.first.is_a?(ErrorValue)
+
         match ? match.last : xs.length.odd? ? xs.last : ErrorValue.new(code: :na)
       end
       register(registry, "CONCAT", 1..255) { |*xs| joined(flatten(xs).map { |x| text(x) }.join) }
@@ -532,7 +568,12 @@ module Furud
     end
 
     def register_lookup_and_info(registry)
-      register(registry, "CHOOSE", 2..255) { |index, *values| values.fetch(integer!(index) - 1) { ErrorValue.new(code: :value) } }
+      register(registry, "CHOOSE", 2..255) do |index, *values|
+        next index if index.is_a?(ErrorValue)
+
+        choice = integer!(index)
+        choice.between?(1, values.length) ? values[choice - 1] : ErrorValue.new(code: :value)
+      end
       register(registry, "INDEX", 2..4) do |array, row, *rest|
         rows = row_matrix(array); row = integer!(row)
         column = rest.empty? ? 1 : integer!(rest.first)
@@ -766,7 +807,7 @@ module Furud
         rows = rows.map { |value| [value] } if array.is_a?(Array) && !array.first.is_a?(Array)
         invalid_matrix = rows.empty? || !rows.first.is_a?(Array) || rows.first.empty? ||
           rows.any? { |row| !row.is_a?(Array) || row.length != rows.first.length }
-        valid_flags = [true, false, 0, 1].include?(by_col) && [true, false, 0, 1].include?(exactly_once)
+        valid_flags = [by_col, exactly_once].all? { |flag| [true, false, 0, 1, nil].include?(flag) }
 
         if invalid_matrix || !valid_flags
           ErrorValue.new(code: :value)

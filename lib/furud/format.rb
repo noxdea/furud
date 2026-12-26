@@ -153,6 +153,9 @@ module Furud
         return sign + parts.map { |part| literal(part) || (part.casecmp?("General") ? general_number(value.abs) : part == "@" ? general_number(value) : part) }.join
       end
 
+      fraction = fraction_range(parts)
+      return sign + format_fraction(Functions.decimal(value).abs, parts, fraction) if fraction
+
       first = parts.index { |part| placeholder?(part) }
       point = parts.index(".")
       exponent = parts.index { |part| part.is_a?(String) && part.match?(/\A[Ee][+-]\z/) }
@@ -201,6 +204,63 @@ module Furud
         end
       end
       sign + output
+    end
+
+    # Where "?/?" or "?/8" stands in a pattern.
+    def fraction_range(parts)
+      slashes = parts.each_index.select { |index| parts[index] == "/" }
+      return if slashes.length != 1 || parts.include?(".") || slashes.first.zero? || !placeholder?(parts[slashes.first - 1])
+
+      slash = slashes.first
+      top = parts[0...slash].reverse.take_while { |part| placeholder?(part) }.length
+      bottom = parts.drop(slash + 1).take_while { |part| part.is_a?(String) && part.match?(/\A[#?\d]\z/) }.length
+      (slash - top)..(slash + bottom) if bottom.positive?
+    end
+
+    def format_fraction(amount, parts, range)
+      slash = parts.index("/")
+      top, bottom = parts[range.begin...slash], parts[(slash + 1)..range.end]
+      marks = parts[0...range.begin].select { |part| placeholder?(part) }
+      whole = marks.empty? ? 0 : amount.floor
+      fixed = bottom.join
+      rest = if fixed.match?(/[1-9]/)
+               denominator = fixed.tr("#?", "0").to_i
+               Rational(((amount - whole) * denominator).round, denominator)
+             else
+               nearest_fraction(amount - whole, 10**[bottom.length, 5].min - 1)
+             end
+      whole, rest = whole + 1, 0r if rest == 1 && marks.any?
+      over, under = denominator ? [(rest * denominator).to_i, denominator] : [rest.numerator, rest.denominator]
+      text = "#{over.to_s.rjust(top.length, { "?" => " ", "0" => "0" }.fetch(top.first, ""))}/#{under.to_s.ljust(bottom.first == "?" ? bottom.length : 0)}"
+      text = " " * text.length if over.zero? && marks.any? && !top.include?("0")
+
+      digits = whole.zero? && !over.zero? ? "" : whole.to_s
+      remaining = marks.length + 1
+      parts.each_with_index.map do |part, index|
+        next index == range.begin ? text : "" if range.cover?(index)
+        next literal(part) || part unless placeholder?(part) && index < range.begin
+
+        remaining -= 1
+        integer_digits(digits, part, remaining, remaining == marks.length, "")
+      end.join
+    end
+
+    # The fraction closest to an amount among those with a denominator up to a limit.
+    def nearest_fraction(amount, limit)
+      return amount.to_r if amount.to_r.denominator <= limit
+
+      low, high = [0, 1], [1, 0]
+      numerator, denominator = amount.to_r.numerator, amount.to_r.denominator
+      loop do
+        whole = numerator / denominator
+        following = [low[0] + whole * high[0], low[1] + whole * high[1]]
+        break if following[1] > limit
+
+        low, high = high, following
+        numerator, denominator = denominator, numerator - whole * denominator
+      end
+      steps = (limit - low[1]) / high[1]
+      [Rational(low[0] + steps * high[0], low[1] + steps * high[1]), Rational(*high)].min_by { |found| (found - amount).abs }
     end
 
     def placeholder?(part) = part == "0" || part == "#" || part == "?"
@@ -286,7 +346,7 @@ module Furud
 
     # Fifteen significant digits, as in Excel's General format.
     def general_number(value)
-      return value.to_s if value.is_a?(Integer) || (value.is_a?(Float) && !value.finite?)
+      return value.to_s if (value.is_a?(Integer) && value.abs < 10**21) || (value.is_a?(Float) && !value.finite?)
 
       text = format("%.15g", value)
       mantissa, exponent = text.split("e")
