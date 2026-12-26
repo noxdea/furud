@@ -4,7 +4,10 @@ require "set"
 
 module Furud
   class Engine
-    REFERENCE_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF ISFORMULA FORMULATEXT CELL OFFSET].freeze
+    REFERENCE_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF ISFORMULA FORMULATEXT CELL SHEET SHEETS].freeze
+    SHEET_FUNCTIONS = %w[INDIRECT SHEET SHEETS].freeze
+    # These only use where their arguments are, so a cell may pass itself, as in ROWS(A$1:A1).
+    POSITION_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF SHEET SHEETS].freeze
     # Spill results can feed back into earlier formulas; past this many passes they are circular.
     MAX_PASSES = 100
     # Function calls plus array cells that the LAMBDA functions of one formula may go through.
@@ -32,7 +35,7 @@ module Furud
     Scope = Struct.new(:locals, :running, :named, :work)
     private_constant :CircularRead, :Local, :Scope
 
-    attr_reader :source, :locale
+    attr_reader :source, :locale, :sheet_names
 
     def initialize(source = nil, functions: Functions.standard, locale: :en,
                    iterative: false, max_iterations: 100, epsilon: 0.001)
@@ -74,6 +77,17 @@ module Furud
       @range_cache = {}
       @growing_ranges = {}
       @extents = {}
+    end
+
+    # The sheets of the workbook in their order, for SHEET, SHEETS, and INDIRECT.
+    def sheet_names=(names)
+      names = names&.map { |name| name.to_s.dup.freeze }&.freeze
+      return if names == @sheet_names
+
+      @sheet_names = names
+      @formulas.each do |reference, ast|
+        mark_dirty(reference) if with_named_formulas(ast, reference).any? { |node| calls_any?(node, SHEET_FUNCTIONS) }
+      end
     end
 
     def set(reference, input)
@@ -229,10 +243,10 @@ module Furud
     def add_formula_edges(reference, ast)
       formulas = with_named_formulas(ast, reference)
       references = formulas
-        .flat_map { |node| Formula.references(node) + dynamic_precedents(node, reference) + name_precedents(node, reference) }
+        .flat_map { |node| read_references(node, reference) + dynamic_precedents(node, reference) + name_precedents(node, reference) }
         .map { |precedent| precedent.is_a?(Reference) ? plain(precedent) : precedent }.uniq
       @precedents[reference] = references
-      @dynamic_formulas.add(reference) if formulas.any? { |node| dynamic_reference?(node) }
+      @dynamic_formulas.add(reference) if formulas.any? { |node| dynamic_reference?(node, reference) }
       @volatile_formulas.add(reference) if formulas.any? { |node| volatile_formula?(node) }
       references.each do |precedent|
         if precedent.is_a?(Reference)
@@ -241,6 +255,28 @@ module Furud
           @range_dependents.add(precedent, reference)
         end
       end
+    end
+
+    # The references whose cells a formula reads.
+    def read_references(node, origin, found = [])
+      case node.type
+      when :reference, :qualified_reference, :range then return found.concat(Formula.references(node))
+      when :call
+        if POSITION_FUNCTIONS.include?(node.value)
+          node.children.each { |child| read_references(child, origin, found) unless %i[reference qualified_reference range].include?(child.type) }
+          return found
+        elsif indexes_itself?(node, origin)
+          node.children.drop(1).each { |child| read_references(child, origin, found) }
+          return found
+        end
+      end
+      node.children.each { |child| read_references(child, origin, found) }
+      found
+    end
+
+    # INDEX(A:A,ROW()-1) in column A reads one cell above it and not the column.
+    def indexes_itself?(node, origin)
+      node.value == "INDEX" && node.children.first&.type == :range && Formula.references(node.children.first).first.include?(origin)
     end
 
     def mark_dirty(reference)
@@ -429,6 +465,9 @@ module Furud
                when :error then node.value
                when :reference, :qualified_reference then read_cell(node.value)
                when :range then read_range(node, origin)
+               when :span
+                 area = span_area(node, origin)
+                 area.is_a?(Area) ? range_from_area(area) : area
                when :name then read_name(node.value, origin)
                when :array
                  ArrayValue.new(rows: node.children.map { |row| row.children.map { |child| evaluate(child, origin) } })
@@ -514,7 +553,12 @@ module Furud
       when "INDIRECT"
         return evaluate_indirect(evaluate(children[0], origin), origin)
       when "OFFSET"
-        return evaluate_offset(node, origin)
+        return read_reference(offset_area(node, origin))
+      when "INDEX"
+        area = index_area(children, origin)
+        return read_reference(area) if area
+      when "CELL"
+        return cell_information(children, origin)
       when "LET"
         return evaluate_let(children, origin)
       when "LAMBDA"
@@ -525,15 +569,21 @@ module Furud
       end
 
       args = children.map { |child| function_argument(child, name, origin) }
-      args = [origin] if args.empty? && %w[ROW COLUMN].include?(name)
+      args = [origin] if args.empty? && %w[ROW COLUMN SHEET].include?(name)
       case name
       when "FORMULATEXT"
         return @formula_text[args.first] || ErrorValue.new(code: :na)
       when "ISFORMULA"
         return @formulas.key?(args.first)
+      when "SHEET"
+        return sheet_number(args.first)
+      when "SHEETS"
+        return args.first if args.first.is_a?(ErrorValue)
+        return ErrorValue.new(code: :na) if args.first.nil? ? !@sheet_names : !(args.first.is_a?(Reference) || args.first.is_a?(Area))
+        return args.empty? ? @sheet_names.length : 1
       when "COUNTBLANK"
         count = entry.call(*args)
-        area = reference_argument(children.first, origin)
+        area = resolve_reference(children.first, origin)
         # Reading a whole column stops at the last used row; the rest is blank.
         return count.is_a?(ErrorValue) || !area.is_a?(Area) ? count : count + cell_count(area) - args.first.height * args.first.width
       end
@@ -662,22 +712,59 @@ module Furud
     end
 
     def evaluate_indirect(text, origin)
+      ast = indirect_node(text, origin)
+      ast.is_a?(ErrorValue) ? ast : with_locals({}) { evaluate(ast, origin) }
+    end
+
+    def indirect_node(text, origin)
       return text if text.is_a?(ErrorValue)
 
       ast = Formula.parse("=#{Functions.text(text)}", origin: origin)
-      return ErrorValue.new(code: :ref) unless %i[reference qualified_reference range name].include?(ast.type)
-
-      with_locals({}) { evaluate(ast, origin) }
+      known = %i[reference qualified_reference range name].include?(ast.type) &&
+        Formula.references(ast).all? { |reference| @sheet_names.nil? || sheet_index(reference.sheet) }
+      known ? ast : ErrorValue.new(code: :ref)
     rescue ParseError
       ErrorValue.new(code: :ref)
     end
 
+    def sheet_index(name) = @sheet_names&.index { |sheet| sheet.casecmp?(name.to_s) }
+
+    def sheet_number(target)
+      return target if target.is_a?(ErrorValue)
+      return ErrorValue.new(code: :value) unless target.is_a?(String) || target.is_a?(Reference) || target.is_a?(Area)
+
+      index = sheet_index(target.is_a?(String) ? target : target.sheet)
+      index ? index + 1 : ErrorValue.new(code: :na)
+    end
+
+    # What a formula can know of a cell. Its format, width, and file belong to the host.
+    def cell_information(children, origin)
+      information = evaluate(children[0], origin)
+      return information if information.is_a?(ErrorValue)
+
+      target = children[1] ? required_reference(children[1], origin) : origin
+      return target if target.is_a?(ErrorValue)
+
+      cell = target.is_a?(Area) ? Reference.new(sheet: target.sheet, row: target.top, column: target.left) : target
+      case Functions.text(information).downcase
+      when "address"
+        Formula.render_reference_for(cell.with(absolute_row: true, absolute_column: true), origin)
+      when "row" then cell.row
+      when "col" then cell.column
+      when "contents" then read_cell(cell)
+      when "type"
+        value = read_cell(cell)
+        value.nil? ? "b" : value.is_a?(String) ? "l" : "v"
+      else ErrorValue.new(code: :value)
+      end
+    end
+
     def function_argument(child, name, origin)
-      reference = reference_argument(child, origin) if REFERENCE_FUNCTIONS.include?(name)
+      reference = resolve_reference(child, origin) if REFERENCE_FUNCTIONS.include?(name)
       return reference if reference
 
       value = evaluate(child, origin)
-      return value unless Functions::AGGREGATES.include?(name) && !value.is_a?(ArrayValue) && reference_argument(child, origin)
+      return value unless Functions::AGGREGATES.include?(name) && !value.is_a?(ArrayValue) && refers?(child, origin)
 
       ArrayValue.new(rows: [[value]])
     end
@@ -698,10 +785,97 @@ module Furud
       end
     end
 
-    def evaluate_offset(node, origin)
-      base = function_argument(node.children.fetch(0), "OFFSET", origin)
+    # Whether a node stands for cells, found without evaluating it.
+    def refers?(node, origin)
+      return !reference_argument(node, origin).nil? unless node.type == :call && !local_named(node.value)
+
+      node.value == "OFFSET" || node.value == "INDIRECT" || (node.value == "INDEX" && !node.children.empty? && refers?(node.children.first, origin))
+    end
+
+    # Like reference_argument, but also evaluates the functions that return a reference.
+    def resolve_reference(node, origin)
+      return span_area(node, origin) if node.type == :span
+      return reference_argument(node, origin) unless node.type == :call && !local_named(node.value)
+      return unless @functions[node.value]&.accepts?(node.children.length)
+
+      case node.value
+      when "INDIRECT"
+        ast = indirect_node(evaluate(node.children.first, origin), origin)
+        ast.is_a?(ErrorValue) ? ast : with_locals({}) { reference_argument(ast, origin) } || ErrorValue.new(code: :ref)
+      when "OFFSET" then offset_area(node, origin)
+      when "INDEX" then index_area(node.children, origin)
+      when "XLOOKUP" then lookup_area(node.children, origin)
+      end
+    end
+
+    # The reference, or the error of a node that gives none.
+    def required_reference(node, origin)
+      target = resolve_reference(node, origin) || evaluate(node, origin)
+      target.is_a?(Reference) || target.is_a?(Area) || target.is_a?(ErrorValue) ? target : ErrorValue.new(code: :value)
+    end
+
+    def span_area(node, origin)
+      first, last = node.children.map { |child| required_reference(child, origin) }
+      return first if first.is_a?(ErrorValue)
+      return last if last.is_a?(ErrorValue)
+      return ErrorValue.new(code: :ref) if first.sheet != last.sheet
+
+      areas = [area_of(first), area_of(last)]
+      Area.new(sheet: first.sheet, top: areas.map(&:top).min, left: areas.map(&:left).min,
+               bottom: areas.map(&:bottom).max, right: areas.map(&:right).max)
+    end
+
+    def area_of(target)
+      return target if target.is_a?(Area)
+
+      Area.new(sheet: target.sheet, top: target.row, left: target.column, bottom: target.row, right: target.column)
+    end
+
+    def read_reference(area)
+      return area if area.is_a?(ErrorValue)
+      return range_from_area(area) if area.top != area.bottom || area.left != area.right
+
+      read_cell(Reference.new(sheet: area.sheet, row: area.top, column: area.left))
+    end
+
+    # The cells that INDEX picks from a range, or nil when it picks from an array.
+    def index_area(children, origin)
+      base = resolve_reference(children.first, origin)
+      return base unless base.is_a?(Reference) || base.is_a?(Area)
+
+      base = area_of(base)
+      height, width = base.bottom - base.top + 1, base.right - base.left + 1
+      positions = children[1, 2].map { |child| evaluate(child, origin) }
+      error = positions.find { |position| position.is_a?(ErrorValue) }
+      return error if error
+
+      row, column = positions.map { |position| Functions.integer!(position) }
+      row, column = 1, row if column.nil? && height == 1
+      column ||= 1
+      return ErrorValue.new(code: :value) if row.negative? || column.negative?
+      return ErrorValue.new(code: :ref) if row > height || column > width
+
+      top, bottom = row.zero? ? [base.top, base.bottom] : [base.top + row - 1] * 2
+      left, right = column.zero? ? [base.left, base.right] : [base.left + column - 1] * 2
+      Area.new(sheet: base.sheet, top: top, left: left, bottom: bottom, right: right)
+    end
+
+    def lookup_area(children, origin)
+      result = resolve_reference(children[2], origin)
+      return result unless result.is_a?(Reference) || result.is_a?(Area)
+
+      lookup, array, match_mode, search_mode = children.values_at(0, 1, 4, 5).map { |child| evaluate(child, origin) if child }
+      position = @functions["XMATCH"].call(lookup, array, match_mode || 0, search_mode || 1)
+      return position if position.is_a?(ErrorValue)
+
+      result = area_of(result)
+      across = Functions.row_matrix(array).length == 1 && Functions.row_matrix(array).first.length > 1
+      across ? result.with(left: result.left + position - 1, right: result.left + position - 1) : result.with(top: result.top + position - 1, bottom: result.top + position - 1)
+    end
+
+    def offset_area(node, origin)
+      base = required_reference(node.children.fetch(0), origin)
       return base if base.is_a?(ErrorValue)
-      return ErrorValue.new(code: :value) unless base.is_a?(Reference) || base.is_a?(Area)
 
       area = base.is_a?(Area) ? base : Area.new(sheet: base.sheet || origin.sheet,
                                                  top: base.row, left: base.column,
@@ -717,9 +891,8 @@ module Furud
       shifted = Area.new(sheet: area.sheet, top: area.top + row_shift, left: area.left + column_shift,
                          bottom: area.top + row_shift + height - 1, right: area.left + column_shift + width - 1)
       return ErrorValue.new(code: :ref) if shifted.top < 1 || shifted.left < 1 || shifted.bottom > Formula::MAX_ROW || shifted.right > Formula::MAX_COLUMN
-      return read_cell(Reference.new(sheet: shifted.sheet, row: shifted.top, column: shifted.left)) if height == 1 && width == 1
 
-      range_from_area(shifted)
+      shifted
     rescue IndexError, ArgumentError, TypeError
       ErrorValue.new(code: :value)
     end
@@ -1080,13 +1253,20 @@ module Furud
 
     def normalize_name(name) = name.to_s.downcase
 
-    def dynamic_reference?(ast)
+    def dynamic_reference?(ast, origin)
       found = false
       Formula.visit(ast) do |node|
+        found ||= node.type == :span
         next unless node.type == :call
 
-        found ||= node.value == "OFFSET" || (node.value == "INDIRECT" && node.children.first&.type != :literal)
+        found ||= indexes_itself?(node, origin) || node.value == "OFFSET" || (node.value == "INDIRECT" && node.children.first&.type != :literal)
       end
+      found
+    end
+
+    def calls_any?(ast, names)
+      found = false
+      Formula.visit(ast) { |node| found ||= node.type == :call && names.include?(node.value) }
       found
     end
 
@@ -1103,8 +1283,12 @@ module Furud
 
     def dynamic_precedents(ast, origin)
       references = []
+      positions = []
       Formula.visit(ast) do |node|
         next unless node.type == :call
+
+        positions.concat(node.children) if POSITION_FUNCTIONS.include?(node.value)
+        next if positions.any? { |position| position.equal?(node) }
 
         if node.value == "INDIRECT" && node.children.first&.type == :literal && node.children.first.value.is_a?(String)
           begin

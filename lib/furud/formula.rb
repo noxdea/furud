@@ -118,6 +118,7 @@ module Furud
           last = Node.new(type: :reference, value: last.value.with(sheet: nil))
         end
         "#{render_node(first, origin, 100)}:#{render_node(last, origin, 100)}"
+      when :span then node.children.map { |child| render_node(child, origin, 100) }.join(":")
       when :name then node.value
       when :error then node.value.to_s
       when :array
@@ -446,6 +447,8 @@ module Furud
     end
 
     class Parser
+      REFERENCE_CALLS = %w[INDEX INDIRECT OFFSET XLOOKUP].freeze
+
       def initialize(source, origin:)
         @origin = origin
         source = source.sub(/\A\s*=/, "")
@@ -485,14 +488,16 @@ module Furud
       def postfix
         node = primary
         if current.type == :colon
-          raise ParseError, "range endpoint must be a cell reference at #{current.position}" unless %i[reference qualified_reference].include?(node.type)
-
-          advance
-          last = reference_primary
-          if node.type == :qualified_reference && last.type == :reference
-            last = Node.new(type: :reference, value: last.value.with(sheet: node.value.sheet))
+          first = endpoint(node, advance.position)
+          position = current.position
+          last = endpoint(primary, position)
+          if cell?(first) && cell?(last)
+            last = Node.new(type: :reference, value: last.value.with(sheet: first.value.sheet)) if first.type == :qualified_reference && last.type == :reference
+            node = Node.new(type: :range, value: nil, children: [first, last])
+          else
+            # Where a range ends that a function gives is only known when the formula is evaluated.
+            node = Node.new(type: :span, children: [first, last])
           end
-          node = Node.new(type: :range, value: nil, children: [node, last])
         end
         node = Node.new(type: :postfix, value: "%", children: [node]) while accept_operator("%")
         node
@@ -523,12 +528,13 @@ module Furud
         end
       end
 
-      def reference_primary
-        token = advance
-        raise ParseError, "range endpoint must be a cell reference at #{token.position}" unless %i[reference qualified_reference].include?(token.type)
+      def endpoint(node, position)
+        return node if cell?(node) || (node.type == :call && REFERENCE_CALLS.include?(node.value))
 
-        Node.new(type: token.type, value: token.value)
+        raise ParseError, "range endpoint must be a cell reference at #{position}"
       end
+
+      def cell?(node) = node.type == :reference || node.type == :qualified_reference
 
       def identifier(token)
         return Node.new(type: :name, value: token.value) unless current.type == :lparen

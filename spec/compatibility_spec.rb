@@ -219,6 +219,63 @@ RSpec.describe "spreadsheet compatibility" do
       end
     end
 
+    it "takes a range up to the cell that a function gives" do
+      engine = Furud::Engine.new
+      10.times { |row| engine.set(address("A#{row + 1}"), row + 1) }
+      { "=SUM(A2:INDEX(A:A,4))" => 9, "=SUM(INDEX(A1:A9,2):A4)" => 9, "=SUM(OFFSET(A1,1,0):INDIRECT(\"A4\"))" => 9,
+        "=SUM(XLOOKUP(3,A1:A9,A1:A9):XLOOKUP(5,A1:A9,A1:A9))" => 12, "=SUM(A2:INDEX(A:A,4))%" => 0.09,
+        "=SUM(A1:INDEX(A1:A3,4))" => Furud::ErrorValue.new(code: :ref),
+        "=SUM(A1:INDIRECT(\"Other!A3\"))" => Furud::ErrorValue.new(code: :ref) }.each do |formula, expected|
+        engine.set(address("C1"), formula)
+        expect(engine.value(address("C1"))).to eq(expected), formula
+        expect(Furud::Formula.render(Furud::Formula.parse(formula))).to eq(formula)
+      end
+
+      engine.set(address("C1"), "=SUM(A2:INDEX(A:A,B1))")
+      engine.set(address("B1"), 3)
+      expect(engine.value(address("C1"))).to eq(5)
+      engine.set(address("A3"), 30)
+      expect(engine.value(address("C1"))).to eq(32)
+      engine.insert_rows(nil, 1)
+      expect(engine.formula(address("C2"))).to eq("=SUM(A3:INDEX(A:A,B2))")
+
+      ["=SUM(A5:INDEX(B:B,4))", "=OFFSET(A5,1,0)", "=CELL(\"contents\",A5)", "=ROW(A5)"].each.with_index(20) { |formula, row| engine.set(address("D#{row}"), formula) }
+      engine.delete_rows(nil, 5)
+      expect((19..22).map { |row| engine.value(address("D#{row}")) }).to all(eq(Furud::ErrorValue.new(code: :ref)))
+    end
+
+    it "uses the position of a reference without reading its cells" do
+      engine = Furud::Engine.new
+      { "A1" => "=ROW(A1)", "A2" => "=ROWS(A$1:A2)", "A3" => "=INDEX(A:A,ROW()-1)+10", "A4" => "=SUM(A$1:INDEX(A:A,ROW()-1))",
+        "B1" => "=ROW(INDIRECT(\"A7\"))", "B2" => "=SUMPRODUCT(ROW(INDIRECT(\"1:5\")))", "B3" => "=COLUMN(OFFSET(A1,0,3))",
+        "B4" => "=ROW(INDEX(A1:A9,4))", "B5" => "=ISREF(INDIRECT(\"A1\"))", "B6" => "=ISREF(INDEX({1,2},1))",
+        "B7" => "=SUM(INDEX(C1:C2,1))", "C1" => "5", "B8" => "=INDEX(A:A,ROW()-8)" }.each { |cell, input| engine.set(address(cell), input) }
+      expect(%w[A1 A2 A3 A4 B1 B2 B3 B4 B5 B6 B7].map { |cell| engine.value(address(cell)) }).to eq([1, 2, 12, 15, 7, 15, 4, 4, true, false, 0])
+      engine.set(address("A1"), 100)
+      expect(engine.value(address("A4"))).to eq(114)
+      engine.set(address("A4"), "=SUM(A$1:INDEX(A:A,ROW()))")
+      expect(engine.value(address("A4"))).to eq(Furud::ErrorValue.new(code: :cycle))
+    end
+
+    it "knows the order of the sheets and what CELL can tell" do
+      engine = Furud::Engine.new
+      cell = ->(row, sheet = "Sales") { Furud::Reference.new(sheet: sheet, row: row, column: 1) }
+      na, ref, value = %i[na ref value].map { |code| Furud::ErrorValue.new(code: code) }
+      formulas = ["=SHEET()", "=SHEET(Costs!A1)", "=SHEET(\"costs\")", "=SHEET(\"None\")", "=SHEETS()", "=SHEETS(A1:B2)", "=ISREF(INDIRECT(\"None!A1\"))", "=INDIRECT(\"None!A1\")"]
+      formulas.each.with_index(1) { |formula, row| engine.set(cell.call(row), formula) }
+      read = -> { formulas.each_index.map { |index| engine.value(cell.call(index + 1)) } }
+      expect(read.call).to eq([na, na, na, na, na, 1, true, nil])
+      engine.sheet_names = %w[Costs Sales]
+      expect(read.call).to eq([2, 1, 1, na, 2, 1, false, ref])
+
+      engine.set(cell.call(20), "x")
+      { "\"address\",B3" => "$B$3", "\"address\",Costs!B3:C4" => "Costs!$B$3", "\"ROW\",B3" => 3, "\"col\",B3" => 2, "\"row\"" => 30,
+        "\"contents\",A20" => "x", "\"type\",A20" => "l", "\"type\",A21" => "b", "\"type\",A5" => "v", "\"width\",A5" => value, "\"row\",5" => value }.each do |arguments, expected|
+        engine.set(cell.call(30), "=CELL(#{arguments})")
+        expect(engine.value(cell.call(30))).to eq(expected), arguments
+      end
+    end
+
     it "shrinks a range whose first rows are deleted" do
       render = lambda do |formula, type, at, count|
         Furud::Formula.render(Furud::Formula.adjust(Furud::Formula.parse(formula), { type: type, at: at, count: count }))

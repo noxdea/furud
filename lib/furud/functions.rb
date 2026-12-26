@@ -627,6 +627,8 @@ module Furud
       end
       register(registry, "FORMULATEXT", 1) { |x| x.is_a?(String) && x.start_with?("=") ? x : ErrorValue.new(code: :na) }
       register(registry, "HYPERLINK", 1..2) { |url, label = url| text(label) }
+      register(registry, "SHEET", 0..1) { |_ref = nil| ErrorValue.new(code: :na) }
+      register(registry, "SHEETS", 0..1) { |_ref = nil| ErrorValue.new(code: :na) }
       register(registry, "CELL", 1..2) { |_info, _ref = nil| ErrorValue.new(code: :value) }
       register(registry, "ISREF", 1) { |x| x.is_a?(Reference) || x.is_a?(Area) }
       register(registry, "INDIRECT", 1..2) { |_ref, _a1 = true| ErrorValue.new(code: :ref) }

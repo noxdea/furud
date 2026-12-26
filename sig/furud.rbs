@@ -72,6 +72,8 @@ module Furud
   class Engine
     attr_reader source: untyped
     attr_reader locale: Symbol
+    attr_reader sheet_names: Array[String]?
+    def sheet_names=: (Array[String]? names) -> Array[String]?
     def initialize: (?untyped source, ?functions: Functions::Registry, ?locale: Symbol, ?iterative: bool, ?max_iterations: Integer, ?epsilon: Numeric) -> void
     def set: (Reference, untyped input) -> untyped
     def clear: (Reference) -> nil

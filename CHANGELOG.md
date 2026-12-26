@@ -15,6 +15,10 @@
   - `COMPLEX`, `IMSUM`, `IMEXP`, and the other functions for complex numbers;
   - `BESSELI`, `BESSELJ`, `BESSELK`, and `BESSELY`;
   - `VDB`, `AMORLINC`, `AMORDEGRC`, `ACOT`, `ACOTH`, `PERCENTOF`, `TRIMRANGE`, `ARRAYTOTEXT`, and `VALUETOTEXT`.
+- Add `SHEET`, `SHEETS`, and `Engine#sheet_names=`, and the `address`, `row`, `col`, `contents`, and `type` of `CELL`.
+- Accept a function at the end of a range, as in `=SUM(A1:INDEX(A:A,5))` or `=SUM(OFFSET(A1,1,0):A9)`. The formula did not parse.
+- Take the position of what `INDIRECT`, `OFFSET`, and `INDEX` refer to in `ROW`, `ROWS`, `ISREF`, and similar functions. `=ROW(INDIRECT("A7"))` was `1`.
+- Let a cell use its own position, as in `=ROW(A1)` or `=ROWS(A$1:A1)` in `A1`, and `INDEX` read another cell of its own column. Both were `#CYCLE!`.
 - Accept the name of a function in place of a `LAMBDA`, as in `=BYROW(A1:C9,SUM)`.
 - Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.
 - Read a range that grows from row to row, such as `=SUM(A$1:A9)`, only once, and keep the results of a range that several formulas summarize. 4,000 running totals take 0.2 instead of 11 seconds, and an edit above them 0.01 instead of 1.2 seconds.
