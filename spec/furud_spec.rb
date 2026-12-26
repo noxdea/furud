@@ -26,6 +26,14 @@ RSpec.describe Furud do
       expect(engine.value(origin)).to eq(Furud::ErrorValue.new(code: :div0))
     end
 
+    it "takes the end of a range from the sheet of its start in either notation" do
+      origin = Furud::Reference.new(sheet: "Main", row: 1, column: 1)
+      %w[B2 R2C2].each do |last|
+        ast = Furud::Formula.parse("=Other!A1:#{last}", origin: origin)
+        expect(ast.children.map { |child| child.value.sheet }).to eq(%w[Other Other])
+      end
+    end
+
     it "supports A1, quoted sheet, and R1C1 references" do
       ast = described_class.parse("=SUM('Annual Plan'!$A$1:B2)+R[1]C[-1]", origin: origin)
       expect(described_class.render(ast, origin: origin)).to eq("=SUM('Annual Plan'!$A$1:B2)+A3")

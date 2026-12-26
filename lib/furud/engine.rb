@@ -1179,6 +1179,8 @@ module Furud
     end
 
     def name_precedents(ast, origin)
+      return [] if @names.empty?
+
       references = []
       Formula.free_names(ast).each do |name|
         area = @names[normalize_name(name)]
