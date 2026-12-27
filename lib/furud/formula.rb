@@ -122,6 +122,7 @@ module Furud
       when :union then "(#{node.children.map { |child| render_node(child, origin) }.join(",")})"
       when :span then node.children.map { |child| render_node(child, origin, 100) }.join(":")
       when :name then node.value
+      when :optional then "[#{node.value}]"
       when :error then node.value.to_s
       when :array
         "{" + node.children.map { |row| row.children.map { |child| render_node(child, origin) }.join(",") }.join(";") + "}"
@@ -185,7 +186,7 @@ module Furud
         *definitions, body = node.children
         definitions.each_slice(node.value == "LET" ? 2 : 1) do |name, value|
           free_names(value, bound, names) if value
-          bound += [name.value.downcase] if name.type == :name
+          bound += [name.value.downcase] if name.type == :name || name.type == :optional
         end
         free_names(body, bound, names) if body
       else
@@ -410,6 +411,9 @@ module Furud
           return Token.new(:identifier, identifier, position)
         end
 
+        # An optional parameter of LAMBDA.
+        return Token.new(:optional, @scanner[1], position) if @scanner.scan(/\[\s*([\p{L}_\\][\p{L}\p{M}\p{N}_.\\]*)\s*\]/)
+
         raise ParseError, "unexpected character #{@scanner.peek(1).inspect} at #{position}"
       end
 
@@ -455,7 +459,7 @@ module Furud
     end
 
     class Parser
-      REFERENCE_CALLS = %w[ANCHORARRAY INDEX INDIRECT OFFSET XLOOKUP].freeze
+      REFERENCE_CALLS = %w[ANCHORARRAY CHOOSE IF INDEX INDIRECT OFFSET XLOOKUP].freeze
       REFERENCE_NODES = %i[reference qualified_reference range span union intersection name error].freeze
       REFERENCE_TOKENS = %i[reference qualified_reference whole_range qualified_whole_range identifier error].freeze
 
@@ -585,17 +589,23 @@ module Furud
       def identifier(token)
         return Node.new(type: :name, value: token.value) unless current.type == :lparen
 
-        node = Node.new(type: :call, value: token.value.sub(/\A_xlfn\.(?:_xlws\.)?/i, "").upcase, children: arguments)
+        name = token.value.sub(/\A_xlfn\.(?:_xlws\.)?/i, "").upcase
+        node = Node.new(type: :call, value: name, children: arguments(optional: name == "LAMBDA"))
         node = Node.new(type: :invoke, children: [node, *arguments]) while current.type == :lparen
         node
       end
 
-      def arguments
+      def arguments(optional: false)
         expect(:lparen)
         args = []
         unless current.type == :rparen
           loop do
-            args << (%i[separator rparen].include?(current.type) ? Node.new(type: :literal) : expression)
+            args << if %i[separator rparen].include?(current.type) then Node.new(type: :literal)
+                    elsif optional && current.type == :optional then Node.new(type: :optional, value: advance.value)
+                    elsif optional && current.type == :identifier && current.value.match?(/\A_xlop\./i) # As workbooks store it.
+                      Node.new(type: :optional, value: advance.value.sub(/\A_xlop/i, "_xlpm"))
+                    else expression
+                    end
             break unless current.type == :separator
 
             advance

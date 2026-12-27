@@ -55,7 +55,7 @@ module Furud
       %w[COUNTIFS] => 1.step(254, 2), %w[SUMIFS AVERAGEIFS MAXIFS MINIFS] => 2.step(254, 2),
       %w[PERCENTRANK PERCENTRANK.INC PERCENTRANK.EXC Z.TEST ZTEST INDEX] => [1, 2], %w[PROB] => [2, 3],
       %w[RANK RANK.EQ RANK.AVG MATCH] => [0, 2], %w[XMATCH VLOOKUP HLOOKUP] => [0, 2, 3], %w[XLOOKUP] => [0, 4, 5],
-      %w[LOOKUP FORECAST FORECAST.LINEAR CHOOSE] => [0], %w[WORKDAY WORKDAY.INTL NETWORKDAYS NETWORKDAYS.INTL] => [0, 1],
+      %w[LOOKUP FORECAST FORECAST.LINEAR CHOOSE SUBTOTAL] => [0], %w[WORKDAY WORKDAY.INTL NETWORKDAYS NETWORKDAYS.INTL] => [0, 1],
       %w[IFS] => 0.step(254, 2), %w[SWITCH] => [0, *1.step(253, 2)]
     }.flat_map { |names, positions| names.map { |name| [name, positions.to_a.freeze] } }.to_h.freeze
     # Pick one of their arguments for each cell, so all of them map together.
@@ -640,8 +640,8 @@ module Furud
           sheet.nil? ? cell : "#{Formula.render_sheet(text(sheet))}!#{cell}"
         end
       end
-      register(registry, "ROW", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.top, ref.bottom).then { |rows| ArrayValue.new(rows: rows) } : ref.is_a?(Reference) ? ref.row : 1 }
-      register(registry, "COLUMN", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.left, ref.right).then { |rows| ArrayValue.new(rows: rows.transpose) } : ref.is_a?(Reference) ? ref.column : 1 }
+      register(registry, "ROW", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.top, ref.bottom).then { |rows| ArrayValue.new(rows: rows) } : ref.is_a?(Reference) ? ref.row : ref.nil? ? 1 : ErrorValue.new(code: :value) }
+      register(registry, "COLUMN", 0..1) { |ref = nil| ref.is_a?(Area) ? index_array(ref.left, ref.right).then { |rows| ArrayValue.new(rows: rows.transpose) } : ref.is_a?(Reference) ? ref.column : ref.nil? ? 1 : ErrorValue.new(code: :value) }
       register(registry, "ROWS", 1) { |x| x.is_a?(Area) ? x.bottom - x.top + 1 : matrix(x).length }
       register(registry, "COLUMNS", 1) { |x| x.is_a?(Area) ? x.right - x.left + 1 : matrix(x).first&.length || 0 }
       # Only the engine knows where these point.
@@ -678,7 +678,7 @@ module Furud
       register(registry, "OFFSET", 3..5, volatile: true) { |_ref, _rows, _columns, _height = 1, _width = 1| ErrorValue.new(code: :ref) }
       # These evaluate their arguments themselves, so only the engine can run them.
       { "LET" => 3..253, "LAMBDA" => 1..254, "MAP" => 2..255, "REDUCE" => 3, "SCAN" => 3,
-        "BYROW" => 2, "BYCOL" => 2, "MAKEARRAY" => 3 }.each do |name, arity|
+        "BYROW" => 2, "BYCOL" => 2, "MAKEARRAY" => 3, "ISOMITTED" => 1 }.each do |name, arity|
         register(registry, name, arity) { |*| ErrorValue.new(code: :value) }
       end
       register(registry, "FILTER", 2..3) do |array, include, *fallback|

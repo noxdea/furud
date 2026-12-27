@@ -9,6 +9,10 @@ module Furud
     UNION_FUNCTIONS = %w[LARGE SMALL RANK RANK.EQ RANK.AVG PERCENTILE PERCENTILE.INC PERCENTILE.EXC QUARTILE QUARTILE.INC QUARTILE.EXC
                          PERCENTRANK PERCENTRANK.INC PERCENTRANK.EXC TRIMMEAN FREQUENCY TEXTJOIN CONCAT COUNTA].freeze
     SHEET_FUNCTIONS = %w[INDIRECT SHEET SHEETS].freeze
+    # These give back one of their arguments, which may be a reference.
+    BRANCHES = %w[IF IFS SWITCH CHOOSE].freeze
+    # These read a separate range for each cell of an array in OFFSET or INDIRECT.
+    MAPPED_OVER_RANGES = %w[SUBTOTAL SUMIF SUMIFS COUNTIF COUNTIFS AVERAGEIF AVERAGEIFS MAXIFS MINIFS COUNTBLANK N T].freeze
     # These only use where their arguments are, so a cell may pass itself, as in ROWS(A$1:A1).
     POSITION_FUNCTIONS = %w[ROW COLUMN ROWS COLUMNS ISREF SHEET SHEETS].freeze
     # Spill results can feed back into earlier formulas; past this many passes they are circular.
@@ -31,9 +35,10 @@ module Furud
         super()
       end
     end
-    # The value of a LET name or a LAMBDA parameter, and the cells it stands for if it is a reference.
-    Local = Data.define(:value, :reference) do
-      def initialize(value:, reference: nil) = super
+    # The value of a LET name or a LAMBDA parameter, the cells it stands for if it is a reference,
+    # and whether the caller left it out.
+    Local = Data.define(:value, :reference, :omitted) do
+      def initialize(value:, reference: nil, omitted: false) = super
     end
     Scope = Struct.new(:locals, :running, :named, :work)
     private_constant :CircularRead, :Local, :Scope
@@ -517,62 +522,27 @@ module Furud
       return ErrorValue.new(code: :value) unless entry.accepts?(node.children.length)
 
       children = node.children
+      if MAPPED_OVER_RANGES.include?(name) && children.any? { |child| moving_range?(child) }
+        children = settle_ranges(name, children, origin)
+        return children if children.is_a?(ArrayValue)
+      end
       case name
-      when "IF"
-        condition = evaluate(children[0], origin)
-        return condition if condition.is_a?(ErrorValue)
-        return entry.call(condition, *children.drop(1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
-
-        branch = children[Functions.truthy?(condition) ? 1 : 2]
-        return branch ? evaluate(branch, origin) : false
+      when *BRANCHES
+        branch = chosen_branch(name, children, entry, origin)
+        return branch.is_a?(Node) ? evaluate(branch, origin) : branch
       when "IFERROR", "IFNA"
         value = evaluate(children[0], origin)
         return entry.call(value, evaluate(children[1], origin)) if value.is_a?(ArrayValue)
 
         catch_error = value.is_a?(ErrorValue) && (name == "IFERROR" || value.code == :na)
         return catch_error ? evaluate(children[1], origin) : value
-      when "IFS"
-        children.each_slice(2).with_index do |(condition_node, result_node), index|
-          return ErrorValue.new(code: :value) unless result_node
-          condition = evaluate(condition_node, origin)
-          return condition if condition.is_a?(ErrorValue)
-          return entry.call(condition, *children.drop(index * 2 + 1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
-          return evaluate(result_node, origin) if Functions.truthy?(condition)
-        end
-        return ErrorValue.new(code: :na)
-      when "SWITCH"
-        value = evaluate(children[0], origin)
-        return value if value.is_a?(ErrorValue)
-        return entry.call(value, *children.drop(1).map { |child| evaluate(child, origin) }) if value.is_a?(ArrayValue)
-
-        children.drop(1).each_slice(2).with_index do |(match_node, result_node), index|
-          return evaluate(match_node, origin) unless result_node
-          match = evaluate(match_node, origin)
-          return match if match.is_a?(ErrorValue)
-          return entry.call(value, match, *children.drop(index * 2 + 2).map { |child| evaluate(child, origin) }) if match.is_a?(ArrayValue)
-
-          return evaluate(result_node, origin) if Functions.compare(value, match).zero?
-        end
-        return ErrorValue.new(code: :na)
-      when "CHOOSE"
-        index = evaluate(children[0], origin)
-        return index if index.is_a?(ErrorValue)
-        return entry.call(index, *children.drop(1).map { |child| evaluate(child, origin) }) if index.is_a?(ArrayValue)
-
-        index = Functions.integer!(index)
-        return index.between?(1, children.length - 1) ? evaluate(children[index], origin) : ErrorValue.new(code: :value)
       when "INDIRECT"
         return evaluate_indirect(evaluate(children[0], origin), origin)
       when "OFFSET"
         return read_reference(offset_area(node, origin))
       when "INDEX"
-        base = resolve_reference(children.first, origin)
-        return base if base.is_a?(ErrorValue)
-
-        positions = children.drop(1).map { |child| evaluate(child, origin) }
-        return read_reference(indexed_area(area_of(base), positions)) if base && positions.none?(ArrayValue)
-
-        return entry.call(base ? range_from_area(area_of(base)) : evaluate(children.first, origin), *positions)
+        target = index_target(children, entry, origin)
+        return reference?(target) ? read_reference(target) : target
       when "CELL"
         return cell_information(children, origin)
       when "ANCHORARRAY"
@@ -588,18 +558,30 @@ module Furud
         return evaluate_let(children, origin)
       when "LAMBDA"
         *names, body = children
-        return Lambda.new(names: local_names(names), body: body, locals: @scope ? @scope.locals : {})
+        required = names.take_while { |child| child.type == :name }
+        optional = names.drop(required.length)
+        raise ArgumentError, "a required parameter follows an optional one" unless optional.all? { |child| child.type == :optional }
+
+        return Lambda.new(names: local_names(required) + optional.map { |child| normalize_name(child.value) }, required: required.length,
+                          body: body, locals: @scope ? @scope.locals : {})
+      when "ISOMITTED"
+        return children.first.type == :name && !!local_named(children.first.value)&.omitted
       when "MAP", "REDUCE", "SCAN", "BYROW", "BYCOL", "MAKEARRAY"
         return apply_lambda(name, children, origin)
+      when "COUNTBLANK"
+        target = resolve(children.first, origin)
+        return entry.call(reference?(target) ? read_cell(target) : target) unless target.is_a?(Area)
+
+        cells = range_from_area(target)
+        count = entry.call(cells)
+        # Reading a whole column stops at the last used row; the rest is blank.
+        return count.is_a?(ErrorValue) ? count : count + cell_count(target) - cells.height * cells.width
       end
 
       if children.any? { |child| child.type == :union } && Functions::AGGREGATES.include?(name)
         children = children.flat_map { |child| child.type == :union ? child.children : [child] }
       end
-      args = children.map { |child| function_argument(child, name, origin) }
-      if args.include?(nil) && (omitted = Functions::OMITTED[name])
-        args = args.each_with_index.map { |value, index| children[index].type == :literal && value.nil? ? omitted[index] : value }
-      end
+      args = with_defaults(name, children, children.map { |child| function_argument(child, name, origin) })
       args = [origin] if args.empty? && %w[ROW COLUMN SHEET].include?(name)
       case name
       when "FORMULATEXT"
@@ -612,13 +594,78 @@ module Furud
         return args.first if args.first.is_a?(ErrorValue)
         return ErrorValue.new(code: :na) if args.first.nil? ? !@sheet_names : !(args.first.is_a?(Reference) || args.first.is_a?(Area))
         return args.empty? ? @sheet_names.length : 1
-      when "COUNTBLANK"
-        count = entry.call(*args)
-        area = resolve_reference(children.first, origin)
-        # Reading a whole column stops at the last used row; the rest is blank.
-        return count.is_a?(ErrorValue) || !area.is_a?(Area) ? count : count + cell_count(area) - args.first.height * args.first.width
       end
       entry.call(*args)
+    end
+
+    def with_defaults(name, children, args)
+      return args unless args.include?(nil) && (defaults = Functions::OMITTED[name])
+
+      args.each_with_index.map { |value, index| children[index].type == :literal && value.nil? ? defaults[index] : value }
+    end
+
+    def moving_range?(node) = node.type == :call && %w[OFFSET INDIRECT].include?(node.value) && !local_named(node.value)
+
+    # Evaluates what OFFSET and INDIRECT depend on once, and gives the arguments with the results in place.
+    # If one is an array, gives the results of the function for each of its cells instead, as in
+    # SUBTOTAL(9,OFFSET(A1,{0,1,2},0)).
+    def settle_ranges(name, children, origin)
+      fixed = children.map { |child| moving_range?(child) ? child.children.take(child.value == "OFFSET" ? 1 : 0) : nil }
+      values = children.zip(fixed).flat_map { |child, kept| kept ? child.children.drop(kept.length).map { |part| evaluate(part, origin) } : [] }
+      build = lambda do |cells|
+        children.zip(fixed).map do |child, kept|
+          next child unless kept
+
+          settled = cells.shift(child.children.length - kept.length).map { |value| Node.new(type: :literal, value: value) }
+          Node.new(type: :call, value: child.value, children: kept + settled)
+        end
+      end
+      return build.call(values) if values.none?(ArrayValue)
+
+      Functions.broadcast(values) { |*cells| Functions.first_cell(evaluate(Node.new(type: :call, value: name, children: build.call(cells)), origin)) }
+    end
+
+    # The argument that IF, IFS, SWITCH, or CHOOSE picks, not evaluated yet, or the result when that is an array or an error.
+    def chosen_branch(name, children, entry, origin)
+      case name
+      when "IF"
+        condition = evaluate(children[0], origin)
+        return condition if condition.is_a?(ErrorValue)
+        return entry.call(condition, *children.drop(1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
+
+        branch = children[Functions.truthy?(condition) ? 1 : 2]
+        branch || Node.new(type: :literal, value: false)
+      when "IFS"
+        children.each_slice(2).with_index do |(condition_node, result_node), index|
+          return ErrorValue.new(code: :value) unless result_node
+          condition = evaluate(condition_node, origin)
+          return condition if condition.is_a?(ErrorValue)
+          return entry.call(condition, *children.drop(index * 2 + 1).map { |child| evaluate(child, origin) }) if condition.is_a?(ArrayValue)
+          return result_node if Functions.truthy?(condition)
+        end
+        ErrorValue.new(code: :na)
+      when "SWITCH"
+        value = evaluate(children[0], origin)
+        return value if value.is_a?(ErrorValue)
+        return entry.call(value, *children.drop(1).map { |child| evaluate(child, origin) }) if value.is_a?(ArrayValue)
+
+        children.drop(1).each_slice(2).with_index do |(match_node, result_node), index|
+          return match_node unless result_node
+          match = evaluate(match_node, origin)
+          return match if match.is_a?(ErrorValue)
+          return entry.call(value, match, *children.drop(index * 2 + 2).map { |child| evaluate(child, origin) }) if match.is_a?(ArrayValue)
+
+          return result_node if Functions.compare(value, match).zero?
+        end
+        ErrorValue.new(code: :na)
+      when "CHOOSE"
+        index = evaluate(children[0], origin)
+        return index if index.is_a?(ErrorValue)
+        return entry.call(index, *children.drop(1).map { |child| evaluate(child, origin) }) if index.is_a?(ArrayValue)
+
+        index = Functions.integer!(index)
+        index.between?(1, children.length - 1) ? children[index] : ErrorValue.new(code: :value)
+      end
     end
 
     def evaluate_let(children, origin)
@@ -677,7 +724,7 @@ module Furud
       return value unless node.type == :name && value == ErrorValue.new(code: :name) && !@names.key?(normalize_name(node.value))
 
       entry = @functions[node.value.sub(/\A_xleta\./i, "").upcase]
-      entry ? Lambda.new(names: nil, body: entry, locals: {}) : value
+      entry ? Lambda.new(names: nil, required: nil, body: entry, locals: {}) : value
     end
 
     def single_value(value)
@@ -696,8 +743,9 @@ module Furud
     def invoke(function, arguments, origin)
       raise TypeError, "not a function" unless function.is_a?(Lambda)
       return call_entry(function.body, arguments.map(&:value)) unless function.names
-      raise ArgumentError, "wrong number of arguments" unless arguments.length == function.names.length
+      raise ArgumentError, "wrong number of arguments" unless arguments.length.between?(function.required, function.names.length)
 
+      arguments += Array.new(function.names.length - arguments.length) { Local.new(value: nil, omitted: true) }
       with_locals(function.locals.merge(function.names.zip(arguments).to_h)) do
         running = @scope.running
         raise RangeError, "LAMBDA calls nest too deeply" if running.length >= MAX_LAMBDA_DEPTH
@@ -733,7 +781,19 @@ module Furud
       scope.locals = outer
     end
 
-    def local(node, origin) = Local.new(value: evaluate(node, origin), reference: reference_argument(node, origin))
+    def local(node, origin)
+      omitted = node.type == :literal && node.value.nil?
+      return Local.new(value: evaluate(node, origin), reference: reference_argument(node, origin), omitted: omitted) unless %i[call span intersection].include?(node.type)
+
+      target = resolve(node, origin)
+      reference?(target) ? Local.new(value: evaluate_area(area_of(target)), reference: target) : Local.new(value: target)
+    end
+
+    def evaluate_area(area)
+      count_work(cell_count(area)) if @scope&.running&.any?
+      read_reference(area)
+    end
+
     def local_named(name) = @scope && @scope.locals[normalize_name(name)]
 
     def local_names(nodes)
@@ -793,11 +853,15 @@ module Furud
     def function_argument(child, name, origin)
       return union_cells(child, origin) if child.type == :union && UNION_FUNCTIONS.include?(name)
 
-      reference = resolve_reference(child, origin) if REFERENCE_FUNCTIONS.include?(name)
-      return reference if reference
+      return resolve(child, origin) if REFERENCE_FUNCTIONS.include?(name)
 
+      aggregate = Functions::AGGREGATES.include?(name)
+      if aggregate && child.type == :call && (BRANCHES.include?(child.value) || child.value == "XLOOKUP")
+        target = resolve(child, origin)
+        return reference?(target) ? range_from_area(area_of(target)) : target
+      end
       value = evaluate(child, origin)
-      return value unless Functions::AGGREGATES.include?(name) && !value.is_a?(ArrayValue) && refers?(child, origin)
+      return value unless aggregate && !value.is_a?(ArrayValue) && refers?(child, origin)
 
       ArrayValue.new(rows: [[value]])
     end
@@ -826,24 +890,42 @@ module Furud
       %w[OFFSET ANCHORARRAY SINGLE].include?(node.value) || node.value == "INDIRECT" || (node.value == "INDEX" && !node.children.empty? && refers?(node.children.first, origin))
     end
 
-    # Like reference_argument, but also evaluates the functions that return a reference.
-    def resolve_reference(node, origin)
-      return span_area(node, origin) if node.type == :span
-      return shared_area(node, origin) if node.type == :intersection
-      return reference_argument(node, origin) unless node.type == :call && !local_named(node.value)
-      return unless @functions[node.value]&.accepts?(node.children.length)
-
-      case node.value
-      when "INDIRECT"
-        ast = indirect_node(evaluate(node.children.first, origin), origin)
-        ast.is_a?(ErrorValue) ? ast : with_locals({}) { reference_argument(ast, origin) } || ErrorValue.new(code: :ref)
-      when "OFFSET" then offset_area(node, origin)
-      when "INDEX" then index_area(node.children, origin)
-      when "XLOOKUP" then lookup_area(node.children, origin)
-      when "ANCHORARRAY" then spilled_area(node.children.first, origin)
-      when "SINGLE" then implicit_reference(resolve_reference(node.children.first, origin), origin)
+    # The cells that a node stands for, found also through the functions that return a reference,
+    # or its value if it stands for none. Every part is evaluated once.
+    def resolve(node, origin)
+      case node.type
+      when :span then return span_area(node, origin)
+      when :intersection then return shared_area(node, origin)
+      when :call
+        entry = @functions[node.value] unless local_named(node.value)
+        if entry&.accepts?(node.children.length)
+          case node.value
+          when *BRANCHES
+            branch = chosen_branch(node.value, node.children, entry, origin)
+            return branch.is_a?(Node) ? resolve(branch, origin) : branch
+          when "INDIRECT"
+            ast = indirect_node(evaluate(node.children.first, origin), origin)
+            return ast.is_a?(ErrorValue) ? ast : with_locals({}) { resolve(ast, origin) }
+          when "OFFSET" then return offset_area(node, origin)
+          when "INDEX" then return index_target(node.children, entry, origin)
+          when "XLOOKUP" then return lookup_target(node.children, entry, origin)
+          when "ANCHORARRAY" then return spilled_area(node.children.first, origin)
+          when "SINGLE"
+            target = resolve(node.children.first, origin)
+            return reference?(target) ? implicit_reference(target, origin) : Functions.first_cell(target)
+          end
+        end
       end
+      reference_argument(node, origin) || evaluate(node, origin)
+    rescue ZeroDivisionError
+      ErrorValue.new(code: :div0)
+    rescue Math::DomainError, RangeError
+      ErrorValue.new(code: :num)
+    rescue ArgumentError, TypeError
+      ErrorValue.new(code: :value)
     end
+
+    def reference?(target) = target.is_a?(Reference) || target.is_a?(Area)
 
     def shared_area(node, origin)
       first, last = node.children.map { |child| required_reference(child, origin) }
@@ -879,8 +961,8 @@ module Furud
 
     # The cell of a range in the row or column of the formula, or the first value of an array.
     def implicit_cell(node, origin)
-      target = resolve_reference(node, origin)
-      return Functions.first_cell(evaluate(node, origin)) unless target
+      target = resolve(node, origin)
+      return Functions.first_cell(target) unless reference?(target)
 
       target = implicit_reference(target, origin)
       target.is_a?(ErrorValue) ? target : read_cell(target)
@@ -897,8 +979,8 @@ module Furud
 
     # The reference, or the error of a node that gives none.
     def required_reference(node, origin)
-      target = resolve_reference(node, origin) || evaluate(node, origin)
-      target.is_a?(Reference) || target.is_a?(Area) || target.is_a?(ErrorValue) ? target : ErrorValue.new(code: :value)
+      target = resolve(node, origin)
+      reference?(target) || target.is_a?(ErrorValue) ? target : ErrorValue.new(code: :value)
     end
 
     def span_area(node, origin)
@@ -925,13 +1007,15 @@ module Furud
       read_cell(Reference.new(sheet: area.sheet, row: area.top, column: area.left))
     end
 
-    # The cells that INDEX picks from a range, or nil when it picks from an array.
-    def index_area(children, origin)
-      base = resolve_reference(children.first, origin)
-      return base unless base.is_a?(Reference) || base.is_a?(Area)
+    # The cells that INDEX picks from a range, or the value that it picks from an array.
+    def index_target(children, entry, origin)
+      base = resolve(children.first, origin)
+      return base if base.is_a?(ErrorValue)
 
       positions = children.drop(1).map { |child| evaluate(child, origin) }
-      indexed_area(area_of(base), positions) if positions.none?(ArrayValue)
+      return indexed_area(area_of(base), positions) if reference?(base) && positions.none?(ArrayValue)
+
+      entry.call(reference?(base) ? range_from_area(area_of(base)) : base, *positions)
     end
 
     def indexed_area(base, positions)
@@ -950,14 +1034,17 @@ module Furud
       Area.new(sheet: base.sheet, top: top, left: left, bottom: bottom, right: right)
     end
 
-    def lookup_area(children, origin)
-      result = resolve_reference(children[2], origin)
-      return result unless result.is_a?(Reference) || result.is_a?(Area)
+    def lookup_target(children, entry, origin)
+      values = children.each_with_index.map { |child, index| index == 2 ? resolve(child, origin) : evaluate(child, origin) }
+      lookup, array, result, missing, match_mode, search_mode = with_defaults("XLOOKUP", children, values)
+      return result if result.is_a?(ErrorValue)
 
-      lookup, array, match_mode, search_mode = children.values_at(0, 1, 4, 5).map { |child| evaluate(child, origin) if child }
-      position = @functions["XMATCH"].call(lookup, array, match_mode || 0, search_mode || 1)
-      return position if position.is_a?(ErrorValue)
-      return if position.is_a?(ArrayValue)
+      position = @functions["XMATCH"].call(lookup, array, match_mode || 0, search_mode || 1) if reference?(result)
+      if position.nil? || position.is_a?(ArrayValue)
+        result = range_from_area(area_of(result)) if reference?(result)
+        return entry.call(lookup, array, result, missing, match_mode || 0, search_mode || 1)
+      end
+      return position.code == :na && !missing.nil? ? missing : position if position.is_a?(ErrorValue)
 
       result = area_of(result)
       across = Functions.row_matrix(array).length == 1 && Functions.row_matrix(array).first.length > 1

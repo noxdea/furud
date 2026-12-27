@@ -352,6 +352,21 @@ RSpec.describe "spreadsheet compatibility" do
     evaluates "leaves unselected branches unevaluated",
               "=SWITCH(1,1,\"a\",2,1/0)" => "a", "=CHOOSE(1,5,1/0)" => 5, "=SWITCH(\"b\",\"a\",1,\"b\",2)" => 2, "=SWITCH(3,1,2)" => "#N/A",
               "=IF(TRUE,A1,)" => [7, { "A1" => 7 }]
+    cells = { "A1" => 1, "A2" => 2, "A3" => 3, "A4" => 4, "B1" => 10, "B2" => 20, "B3" => 30, "B4" => 40, "C1" => true, "C2" => "5" }
+    evaluates "gives the reference that IF, IFS, SWITCH, and CHOOSE pick",
+              "=ROW(CHOOSE(2,A1,A3))" => [3, cells], "=COLUMN(IF(FALSE,A1,B4))" => [2, cells], "=ISREF(IFS(FALSE,1,TRUE,A1))" => [true, cells],
+              "=ISREF(IF(TRUE,1,A1))" => [false, cells], "=SUM(OFFSET(SWITCH(1,1,A1,B1),1,0,2))" => [5, cells], "=SUM(A1:IF(TRUE,A3,A4))" => [6, cells],
+              "=SUM(CHOOSE(2,A1,A4):A3)" => [7, cells], "=SUM(IF(TRUE,C1,A1))" => [0, cells], "=MAX(CHOOSE(1,C2),-1)" => [-1, cells],
+              "=ROW(IF({TRUE,FALSE},A1,A2))" => ["#VALUE!", cells], "=ROWS(XLOOKUP(9,A1:A4,B1:B4,\"none\"))" => [1, cells]
+    evaluates "reads a range for each position in OFFSET and INDIRECT",
+              "=SUM(SUBTOTAL({9,1},A1:A4))" => [12.5, cells], "=SUM(SUBTOTAL(9,OFFSET(A1,{0,1,2},0)))" => [6, cells],
+              "=SUMPRODUCT(SUBTOTAL(9,OFFSET(A1,ROW(A1:A4)-1,0)),B1:B4)" => [300, cells], "=SUM(SUMIF(OFFSET(A1,0,{0,1},4),\">2\"))" => [107, cells],
+              "=SUM(N(OFFSET(A1,{0,2},0)))" => [4, cells], "=SUM(COUNTIF(INDIRECT({\"A1:A4\",\"B1:B2\"}),\">1\"))" => [5, cells],
+              "=COUNTBLANK(OFFSET(A1,0,0))&COUNTBLANK(OFFSET(D1,0,0))" => ["01", cells]
+    evaluates "leaves optional parameters of a LAMBDA out",
+              "=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5)" => 5, "=LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))(5,2)" => 7, "=LAMBDA(x,[y],ISOMITTED(y))(5,)" => true,
+              "=LAMBDA(x,[y],x+y)(5)" => 5, "=LAMBDA(x,[y],x)()" => "#VALUE!", "=LAMBDA([x],y,x)(1,2)" => "#VALUE!", "=LAMBDA(x,[y],x)(1,2,3)" => "#VALUE!",
+              "=_xlfn.LAMBDA(_xlpm.x,_xlop.y,IF(_xlfn.ISOMITTED(_xlpm.y),_xlpm.x,0))(5)" => 5
     evaluates "bounds text growth", "=REPT(\"ab\",20000)" => "#VALUE!", "=LEN(REPT(\"a\",32767))" => 32_767, "=REPT(\"a\",32767)&\"b\"" => "#VALUE!"
   end
 

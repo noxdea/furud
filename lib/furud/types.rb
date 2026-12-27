@@ -44,7 +44,7 @@ module Furud
   end
 
   # What LAMBDA evaluates to. It only lives inside a calculation and never reaches a cell.
-  Lambda = Data.define(:names, :body, :locals)
+  Lambda = Data.define(:names, :required, :body, :locals)
   private_constant :Lambda
 
   Adjustment = Data.define(:type, :sheet, :at, :count) do
