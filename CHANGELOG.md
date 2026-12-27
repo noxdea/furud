@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-28
 
 - Accept formulas in `Engine#define_name`, so that a name can hold a calculation or a `LAMBDA` function to call as `=TAX(A1)`.
 - Add 151 functions that were `#NAME?`:
