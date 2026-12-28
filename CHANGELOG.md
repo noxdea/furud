@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `Engine#array_area`, the cells that the formula in a cell fills when it calculates with arrays. Files store these formulas in another way.
+
 ## 0.2.1 - 2026-12-28
 
 - Accept formulas in `Engine#define_name`, so that a name can hold a calculation or a `LAMBDA` function to call as `=TAX(A1)`.

@@ -477,6 +477,26 @@ RSpec.describe "spreadsheet compatibility" do
       expect(%w[A1 A2].map { |name| engine.value(address(name)) }).to eq([0, 2])
     end
 
+    it "tells which formulas calculate with arrays and the cells they fill" do
+      engine = engine_with("A1" => 1, "A2" => 2, "A3" => 3)
+      engine.define_name("Data", Furud::Area.new(sheet: "S", top: 1, left: 1, bottom: 3, right: 1))
+      engine.define_name("Twice", "=Data*2")
+      area = lambda do |formula|
+        engine.set(address("C1"), formula)
+        engine.array_area(address("C1"))&.then { |found| [found.top, found.left, found.bottom, found.right] }
+      end
+      spilled = ["=SORT(A1:A3)", "=A1:A3", "=Twice", "=A1:A3+1", "=ROW(A1:A3)"]
+      expect(spilled.map(&area)).to all(eq([1, 3, 3, 3]))
+      single = ["=SUM(A1:A3*2)", "=SUM(LEN(A1:A3))", "=SUM(-Data)", "=SUM(Twice)", "=SUM(ROW(A1:A3))", "=SUM(COUNTIF(A1:A3,A1:A3))", "=SUM(UNIQUE(A1:A3)%)", "=SUMPRODUCT(--(A1:A3>1))"]
+      expect(single.map(&area)).to all(eq([1, 3, 1, 3]))
+      plain = ["=A1+A2*2", "=SUM(A1:A3)*2", "=IF(SUM(A1:A3)>1,LEN(A1),ROW())", "=COUNTIF(A1:A3,A1)", "=VLOOKUP(A1,A1:A3,1,FALSE)&\"x\"", "=ROWS(SORT(A1:A3))", 5]
+      expect(plain.map(&area)).to all(be_nil)
+
+      engine.set(address("C2"), "taken")
+      expect(area.call("=SORT(A1:A3)")).to eq([1, 3, 1, 3])
+      expect(engine.array_area(address("Z9"))).to be_nil
+    end
+
     it "retries a blocked spill once its cells are free and reports feedback as a cycle" do
       engine = engine_with("A1" => "=SEQUENCE(1,3)", "B1" => 5)
       expect(engine.value(address("A1"))).to eq(Furud::ErrorValue.new(code: :spill))

@@ -40,7 +40,7 @@ engine.formula(total) # => "=SUM(A1:A2)"
 
 Rows and columns are one-based. A source is any object with `value_at(reference)` and optionally `each_in(area) { |reference, value| }`; a storage library can therefore provide sparse range iteration without becoming a Furud dependency. A plain Hash keyed by `[sheet, row, column]` or `Reference` also works.
 
-`set` accepts a formula string beginning with `=` or a raw Ruby value. `value` recalculates pending work before returning a value. `recalculate` returns cells whose values changed; `dirty`, `precedents`, and `dependents` expose pending work and dependency traces. `clear` removes a cell. `define_name` accepts a `Reference` or `Area`.
+`set` accepts a formula string beginning with `=` or a raw Ruby value. `value` recalculates pending work before returning a value. `recalculate` returns cells whose values changed; `dirty`, `precedents`, and `dependents` expose pending work and dependency traces. `array_area` returns the `Area` that a formula fills when it calculates with arrays, such as `=SORT(A1:A9)` or `=SUM(A1:A9*2)`, and `nil` for other cells. `clear` removes a cell. `define_name` accepts a `Reference` or `Area`.
 
 ## Formulas and references
 

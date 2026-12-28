@@ -89,6 +89,7 @@ module Furud
     def define_name: (String name, Reference | Area | String target) -> (Reference | Area | String)
     def precedents: (Reference) -> Array[Reference | Area]
     def dependents: (Reference) -> Array[Reference]
+    def array_area: (Reference) -> Area?
   end
 
   module Functions

@@ -58,6 +58,11 @@ module Furud
       %w[LOOKUP FORECAST FORECAST.LINEAR CHOOSE SUBTOTAL] => [0], %w[WORKDAY WORKDAY.INTL NETWORKDAYS NETWORKDAYS.INTL] => [0, 1],
       %w[IFS] => 0.step(254, 2), %w[SWITCH] => [0, *1.step(253, 2)]
     }.flat_map { |names, positions| names.map { |name| [name, positions.to_a.freeze] } }.to_h.freeze
+    # Give several cells whatever their arguments are. Others do for the ranges they get.
+    ARRAY_RESULTS = %w[
+      ANCHORARRAY BYCOL BYROW CHOOSECOLS CHOOSEROWS DROP EXPAND FILTER FREQUENCY GROWTH HSTACK LINEST LOGEST MAKEARRAY MAP MINVERSE MMULT
+      MODE.MULT MUNIT RANDARRAY REGEXEXTRACT SCAN SEQUENCE SORT SORTBY TAKE TEXTSPLIT TOCOL TOROW TRANSPOSE TREND TRIMRANGE UNIQUE VSTACK WRAPCOLS WRAPROWS
+    ].to_h { |name| [name, true] }.freeze
     # Pick one of their arguments for each cell, so all of them map together.
     CHOICES = %w[CHOOSE IFS SWITCH].freeze
     # What an argument stands for when it is left out between two commas, where that is not a blank.

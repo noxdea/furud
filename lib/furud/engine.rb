@@ -220,7 +220,47 @@ module Furud
       sort_references(dependents.uniq)
     end
 
+    # The cells that an array formula fills, for files that store these formulas in another way.
+    # Nil for a formula that neither spills nor maps an operator or a function over several cells.
+    def array_area(reference)
+      reference = coerce_reference(reference)
+      recalculate unless @dirty.empty?
+      return unless (ast = @formulas[reference])
+
+      cells = @spill_refs.fetch(reference, [])
+      return unless cells.any? || @blocked_spills.key?(reference) || with_named_formulas(ast, reference).any? { |tree| maps_array?(tree) }
+
+      Area.new(sheet: reference.sheet, top: reference.row, left: reference.column,
+               bottom: [reference.row, *cells.map(&:row)].max, right: [reference.column, *cells.map(&:column)].max)
+    end
+
     private
+
+    def maps_array?(ast)
+      found = false
+      Formula.visit(ast) do |node|
+        found ||= case node.type
+                  when :unary, :postfix, :binary then several_cells?(node)
+                  when :call then mapped_arguments(node).any? { |argument| several_cells?(argument) }
+                  end
+      end
+      found
+    end
+
+    def mapped_arguments(node)
+      return node.children if Functions::ELEMENTWISE[node.value] || %w[ROW COLUMN].include?(node.value)
+
+      node.children.values_at(*Functions::SCALAR_POSITIONS.fetch(node.value, []).select { |position| position < node.children.length })
+    end
+
+    def several_cells?(node)
+      case node.type
+      when :range, :union, :span, :array then true
+      when :name then @names[normalize_name(node.value)].is_a?(Area)
+      when :unary, :postfix, :binary then node.children.any? { |child| several_cells?(child) }
+      when :call then Functions::ARRAY_RESULTS.key?(node.value) || mapped_arguments(node).any? { |argument| several_cells?(argument) }
+      end
+    end
 
     # Dependency tables key cells without their $ markers, so $A$1 and A1 are one cell.
     def coerce_reference(reference)
