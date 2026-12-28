@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 - 2026-12-28
 
 - Add `Engine#array_area`, the cells that the formula in a cell fills when it calculates with arrays. Files store these formulas in another way.
 

@@ -8,7 +8,7 @@ RSpec.describe Furud do
   let(:origin) { ref(2, 2, sheet: "Budget") }
 
   it "has a version number" do
-    expect(Furud::VERSION).to eq("0.2.1")
+    expect(Furud::VERSION).to eq("0.2.2")
   end
 
   describe Furud::Formula do
