@@ -17,7 +17,10 @@ module Furud
     module_function
 
     def parse(pattern, locale: :en)
-      sections = split_sections(pattern.to_s).first(4).map do |section|
+      sections = split_sections(pattern.to_s)
+      # An empty section between or after semicolons shows nothing, unlike an empty format.
+      sections = sections.map { |section| section.empty? ? '""' : section } if sections.length > 1
+      sections = sections.first(4).map do |section|
         condition_match = section.match(/\[(<=|>=|<>|=|<|>)(-?\d+(?:\.\d+)?)\]/)
         color = section.match(/\[(black|blue|cyan|green|magenta|red|white|yellow|color\d+)\]/i)&.captures&.first&.downcase
         cleaned = section.gsub(/\[(?:<=|>=|<>|=|<|>)-?\d+(?:\.\d+)?\]/, "")
@@ -231,7 +234,7 @@ module Furud
              end
       whole, rest = whole + 1, 0r if rest == 1 && marks.any?
       over, under = denominator ? [(rest * denominator).to_i, denominator] : [rest.numerator, rest.denominator]
-      text = "#{over.to_s.rjust(top.length, { "?" => " ", "0" => "0" }.fetch(top.first, ""))}/#{under.to_s.ljust(bottom.first == "?" ? bottom.length : 0)}"
+      text = "#{over.to_s.rjust(top.first == "#" ? 0 : top.length, top.first == "0" ? "0" : " ")}/#{under.to_s.ljust(bottom.first == "?" ? bottom.length : 0)}"
       text = " " * text.length if over.zero? && marks.any? && !top.include?("0")
 
       digits = whole.zero? && !over.zero? ? "" : whole.to_s

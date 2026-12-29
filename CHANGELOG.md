@@ -4,6 +4,8 @@
 
 - Fix `RATE` returning `#NUM!` for payments without interest, such as `=RATE(10,-100,1000)`, which gives 0.
 - Fix numbers such as `5.e2`, which lost their exponent on Ruby 3.3 and earlier.
+- Show nothing for an empty section of a number format, so that `;;;` hides a cell and `0;-0;;@` hides zeros. They showed the value.
+- Show fractions in formats such as `# #/#`, which showed the decimal number.
 
 ## 0.2.2 - 2026-12-28
 
@@ -31,7 +33,6 @@
 - Read a range for each position when `OFFSET` or `INDIRECT` gets an array, as in `=SUMPRODUCT(SUBTOTAL(9,OFFSET(A1,ROW(A1:A9)-1,0)))`. This was `#VALUE!`.
 - Accept optional parameters in `LAMBDA`, as in `LAMBDA(x,[y],IF(ISOMITTED(y),x,x+y))`, and add `ISOMITTED`.
 - Give `#VALUE!` instead of `1` in `ROW` and `COLUMN` of something that is not a reference.
-- Do not stop the recalculation with `NoMethodError` when `COUNTBLANK` gets one cell from `OFFSET`, `INDEX`, or `INDIRECT`.
 - Let a cell use its own position, as in `=ROW(A1)` or `=ROWS(A$1:A1)` in `A1`, and `INDEX` read another cell of its own column. Both were `#CYCLE!`.
 - Map the functions that take a range over an array of criteria, keys, or positions, as in `=SUMPRODUCT(1/COUNTIF(A1:A9,A1:A9))`, `=SUM(LARGE(A1:A9,{1,2,3}))`, or `=VLOOKUP(A1,CHOOSE({1,2},C1:C9,B1:B9),2,FALSE)`. They were `#VALUE!` or `#N/A`.
 - Use the default of an argument that is left out before another, as in `=SORT(A1:A9,,-1)`, and count one as zero in `COUNT`, `MAX`, `AND`, and similar functions.
@@ -42,7 +43,6 @@
 - Index a range that several formulas search. 4,000 `COUNTIF`, `SUMIFS`, `VLOOKUP`, or `MATCH` formulas over 4,000 rows take about a tenth of the time or less.
 - Read a range that grows from row to row, such as `=SUM(A$1:A9)`, only once, and keep the results of a range that several formulas summarize. 4,000 running totals take 0.2 instead of 11 seconds, and an edit above them 0.01 instead of 1.2 seconds.
 - Give an error to every formula that reads a loop which iteration did not settle. Some read its last number.
-- Give `#REF!` instead of raising `NoMethodError` when the range of a `COUNTBLANK` is deleted.
 - Give a result instead of `#VALUE!` in most searches of a range that holds text with a broken encoding.
 - Let a function call itself, up to 200 nested calls, instead of returning `#NUM!` at the first one.
 - Load formulas in about 40% less time.
