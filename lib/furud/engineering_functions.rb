@@ -73,7 +73,7 @@ module Furud
 
       imaginary = match[:imaginary].to_s
       imaginary += "1" if match[:unit] && !imaginary.match?(/\d/)
-      [Complex(match[:real].to_f, imaginary.to_f), match[:unit]]
+      [Complex(Functions.float_text(match[:real].to_s), Functions.float_text(imaginary)), match[:unit]]
     end
 
     def combine_complex(values, operator)

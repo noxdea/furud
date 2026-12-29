@@ -473,7 +473,7 @@ module Furud
         percents = digits[/%*\z/].length
         raise ArgumentError, "not numeric" unless (match = NUMBER_TEXT.match(digits.delete_suffix("%" * percents))) && match[1].empty?
 
-        simplify(decimal(match[0].to_f) / 100**percents)
+        simplify(decimal(float_text(match[0])) / 100**percents)
       end
       { "FIXED" => ["%s", "-%s"], "DOLLAR" => ["$%s", "($%s)"] }.each do |name, signs|
         register(registry, name, name == "FIXED" ? 1..3 : 1..2) do |x, digits = 2, no_commas = false|
@@ -928,10 +928,13 @@ module Furud
     TIME_TEXT = /(\d{1,2}):(\d{2})(?::(\d{2}(?:\.\d+)?))?(?:\s*([AP])M)?/i
     DATE_TEXT = %r{\A(?:(?<year>\d{4})(?<sep>[-/])(?<month>\d{1,2})\k<sep>(?<day>\d{1,2})|(?<month>\d{1,2})/(?<day>\d{1,2})/(?<year>\d{4}))(?:(?:T|\s+)(?<time>\d.*))?\z}
 
+    # String#to_f stops at the point in "5.e2" before Ruby 3.4.
+    def float_text(text) = text.sub(/\.(?=e)/i, "").to_f
+
     def numeric_text(text)
       text = text.strip
       if (match = NUMBER_TEXT.match(text))
-        number = text.delete(",").to_f
+        number = float_text(text.delete(","))
         return match[1].empty? ? number : number / 100
       end
 

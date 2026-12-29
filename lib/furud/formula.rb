@@ -399,7 +399,7 @@ module Furud
           raise ParseError, "unterminated string at #{position}"
         end
         if (raw = @scanner.scan(/(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?/))
-          value = raw.match?(/[.Ee]/) ? raw.to_f : raw.to_i
+          value = raw.match?(/[.Ee]/) ? Functions.float_text(raw) : raw.to_i
           raise ParseError, "number out of range at #{position}" if value.is_a?(Float) && value.infinite?
 
           return Token.new(:number, value, position)

@@ -27,6 +27,12 @@ RSpec.describe "General functions" do
     end
   end
 
+  it "reads an exponent after a number that ends with a point" do
+    { "5.e2" => 500, "5.E+2" => 500, "5.e-1" => 0.5, "5." => 5, ".5e1" => 5, "5.25e2" => 525 }.each do |text, value|
+      expect(Furud::Formula.parse("=#{text}").value).to eq(value), text
+    end
+  end
+
   it "rounds decimal numbers in every direction" do
     random = Random.new(1)
     aggregate_failures do
@@ -122,9 +128,9 @@ RSpec.describe "General functions" do
       ["SUBSTITUTE", "aXbXc", "X", "-"] => "a-b-c", ["SUBSTITUTE", "aXbXc", "X", "-", 2] => "aXb-c", ["SUBSTITUTE", "aXbXc", "X", "-", 3] => "aXbXc", ["SUBSTITUTE", "aXb", "X", "-", 0] => "#VALUE!", ["SUBSTITUTE", "abc", "", "-"] => "abc", ["SUBSTITUTE", "a.b", ".", "\\0"] => "a\\0b",
       ["TEXTBEFORE", "a-b-c", "-", 2] => "a-b", ["TEXTBEFORE", "a-b-c", "-", -1] => "a-b", ["TEXTBEFORE", "a-b-c", "-", 3] => "#N/A", ["TEXTBEFORE", "a-b-c", "-", -3] => "#N/A", ["TEXTBEFORE", "a-b-c", "-", 3, 0, 1] => "a-b-c", ["TEXTBEFORE", "a-b-c", "-", -3, 0, 1] => "",
       ["TEXTBEFORE", "aXb", "x"] => "#N/A", ["TEXTBEFORE", "aXb", "x", 1, 1] => "a", ["TEXTBEFORE", "ab", "x", 1, 0, "none"] => "#VALUE!", ["TEXTBEFORE", "ab", "a", 0] => "#VALUE!", ["TEXTAFTER", "a-b-c", "-"] => "b-c", ["TEXTAFTER", "a-b-c", "-", -1] => "c", ["TEXTAFTER", "a-b-c", "-", -3, 0, 1] => "a-b-c", ["TEXTAFTER", "a-b-c", "-", 3, 0, 1] => "", ["TEXTAFTER", "a.b", "."] => "b",
-      ["NUMBERVALUE", "2.500,27", ",", "."] => 2_500.27, ["NUMBERVALUE", " 3 50 "] => 350, ["NUMBERVALUE", "9%%"] => 0.0009, ["NUMBERVALUE", ""] => 0, ["NUMBERVALUE", "1.2.3"] => "#VALUE!", ["NUMBERVALUE", "1.2,3"] => "#VALUE!", ["NUMBERVALUE", "x"] => "#VALUE!", ["NUMBERVALUE", "1", ".", "."] => "#VALUE!", ["NUMBERVALUE", "1", "", ","] => "#VALUE!", ["NUMBERVALUE", "1,5", ",x", "."] => 1.5,
+      ["NUMBERVALUE", "2.500,27", ",", "."] => 2_500.27, ["NUMBERVALUE", " 3 50 "] => 350, ["NUMBERVALUE", "9%%"] => 0.0009, ["NUMBERVALUE", "5.E2"] => 500, ["NUMBERVALUE", ""] => 0, ["NUMBERVALUE", "1.2.3"] => "#VALUE!", ["NUMBERVALUE", "1.2,3"] => "#VALUE!", ["NUMBERVALUE", "x"] => "#VALUE!", ["NUMBERVALUE", "1", ".", "."] => "#VALUE!", ["NUMBERVALUE", "1", "", ","] => "#VALUE!", ["NUMBERVALUE", "1,5", ",x", "."] => 1.5,
       ["FIXED", 1_234.567] => "1,234.57", ["FIXED", -1_234.567, 1] => "-1,234.6", ["FIXED", 1_234.567, -2, true] => "1200", ["FIXED", 44.332, nil] => "44.33", ["FIXED", 1, 128] => "#VALUE!", ["FIXED", 0.5, 0] => "1", ["DOLLAR", -1_234.567, -2] => "($1,200)", ["DOLLAR", 0.5] => "$0.50",
-      ["VALUE", "1,234.5"] => 1_234.5, ["VALUE", "12,34"] => "#VALUE!", ["VALUE", "50%"] => 0.5, ["VALUE", ".5e1"] => 5.0, ["VALUE", "2024-01-02"] => 45_293, ["VALUE", "2024-02-30"] => "#VALUE!", ["VALUE", "1/2/2024 6:00 PM"] => 45_293.75, ["VALUE", "1/2/2024 6:99"] => "#VALUE!", ["VALUE", "12:30 AM"] => 1 / 48.0, ["VALUE", "12:30 pm"] => 25 / 48.0, ["VALUE", "6:00:60"] => "#VALUE!", ["VALUE", "6:60"] => "#VALUE!",
+      ["VALUE", "1,234.5"] => 1_234.5, ["VALUE", "12,34"] => "#VALUE!", ["VALUE", "50%"] => 0.5, ["VALUE", ".5e1"] => 5.0, ["VALUE", "5.e2"] => 500.0, ["VALUE", "2024-01-02"] => 45_293, ["VALUE", "2024-02-30"] => "#VALUE!", ["VALUE", "1/2/2024 6:00 PM"] => 45_293.75, ["VALUE", "1/2/2024 6:99"] => "#VALUE!", ["VALUE", "12:30 AM"] => 1 / 48.0, ["VALUE", "12:30 pm"] => 25 / 48.0, ["VALUE", "6:00:60"] => "#VALUE!", ["VALUE", "6:60"] => "#VALUE!",
       ["VALUE", "6:00:36"] => 21_636 / 86_400.0, ["VALUE", "2024/1-2"] => "#VALUE!", ["VALUE", "2024-01-02T12:00"] => 45_293.5, ["VALUE", ""] => "#VALUE!", ["CHAR", 65] => "A", ["CHAR", 0] => "#VALUE!", ["CHAR", 256] => "#VALUE!", ["CHAR", 255] => "ÿ", ["CODE", ""] => "#VALUE!", ["UNICHAR", 0] => "#VALUE!", ["UNICHAR", 128_512] => "😀", ["UNICODE", "😀a"] => 128_512, ["T", 5] => "",
       ["EXACT", "a", "A"] => false, ["EXACT", 1, "1"] => true, ["TEXTSPLIT", "a,b;c", ",", ";"] => [["a", "b"], ["c", error(:na)]], ["TEXTSPLIT", "a,b;c", ",", ";", false, 0, "-"] => [["a", "b"], ["c", "-"]], ["TEXTSPLIT", "a,,b", ","] => [["a", "", "b"]], ["TEXTSPLIT", "a,,b", ",", nil, true] => [%w[a b]], ["TEXTSPLIT", "aXbxc", "x", nil, false, 1] => [%w[a b c]],
       ["TEXTSPLIT", "aXbxc", "x"] => [%w[aXb c]], ["TEXTSPLIT", "a.b-c", column(".", "-")] => [%w[a b c]], ["TEXTSPLIT", "a;b", nil, ";"] => [["a"], ["b"]], ["TEXTSPLIT", "a", ""] => "#VALUE!", ["TEXTSPLIT", "a", nil] => "#VALUE!", ["TEXTSPLIT", ",,", ",", nil, true] => "#CALC!", ["TEXTSPLIT", "", ","] => [[""]], ["HYPERLINK", "https://example.test"] => "https://example.test", ["HYPERLINK", "u", 5] => "5"
