@@ -1519,7 +1519,7 @@ module Furud
     def rate(periods, payment, present, future, timing, guess)
       x = guess
       100.times do
-        f = x.zero? ? present + payment * periods + future : present * (1 + x)**periods + payment * (1 + x * timing) * ((1 + x)**periods - 1) / x + future
+        f = rate_equation(periods, payment, present, future, timing, x)
         return x if f.abs < 1e-9
         derivative = (rate_equation(periods, payment, present, future, timing, x + 1e-6) - f) / 1e-6
         return ErrorValue.new(code: :num) if derivative.zero?
@@ -1532,7 +1532,16 @@ module Furud
     end
 
     def rate_equation(n, pmt, pv, fv, type, rate)
-      pv * (1 + rate)**n + pmt * (1 + rate * type) * ((1 + rate)**n - 1) / rate + fv
+      pv * (1 + rate)**n + pmt * (1 + rate * type) * annuity_factor(rate, n) + fv
+    end
+
+    # ((1 + rate)**n - 1) / rate, which keeps few digits near zero, so the first terms of its series replace it there.
+    def annuity_factor(rate, n)
+      return ((1 + rate)**n - 1) / rate if (rate * n).abs > 0.01
+
+      sum = 0.0; term = n
+      (2..9).each { |k| sum += term; term *= (n - k + 1) / k * rate }
+      sum
     end
 
     def db(cost, salvage, life, period, month)

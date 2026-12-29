@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fix `RATE` returning `#NUM!` for payments without interest, such as `=RATE(10,-100,1000)`, which gives 0.
+
 ## 0.2.2 - 2026-12-28
 
 - Add `Engine#array_area`, the cells that the formula in a cell fills when it calculates with arrays. Files store these formulas in another way.
