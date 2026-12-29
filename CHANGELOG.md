@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 - 2026-12-30
 
 - Fix `RATE` returning `#NUM!` for payments without interest, such as `=RATE(10,-100,1000)`, which gives 0.
 - Fix numbers such as `5.e2`, which lost their exponent on Ruby 3.3 and earlier.
