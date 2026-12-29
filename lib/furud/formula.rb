@@ -128,7 +128,10 @@ module Furud
         "{" + node.children.map { |row| row.children.map { |child| render_node(child, origin) }.join(",") }.join(";") + "}"
       when :call
         operand = node.children.first if node.children.length == 1
-        return "@#{render_node(operand, origin, 100)}" if operand && node.value == "SINGLE"
+        if operand && node.value == "SINGLE"
+          text = render_node(operand, origin, 100)
+          return operand.type == :intersection ? "@(#{text})" : "@#{text}"
+        end
         return "#{render_node(operand, origin)}#" if node.value == "ANCHORARRAY" && %i[reference qualified_reference name].include?(operand&.type)
 
         "#{node.value}(#{node.children.map { |child| render_node(child, origin) }.join(",")})"
@@ -272,6 +275,11 @@ module Furud
         elsif operation.at <= finish
           finish += operation.count
         end
+        limit = axis == :row ? MAX_ROW : MAX_COLUMN
+        return ErrorValue.new(code: :ref) if start > limit
+
+        # A range up to the last row or column stays there.
+        finish = [finish, limit].min
       else
         deleted_end = operation.at + operation.count - 1
         overlap = [finish, deleted_end].min - [start, operation.at].max + 1
@@ -323,7 +331,8 @@ module Furud
     end
 
     def render_sheet(sheet)
-      return sheet if sheet.match?(/\A[A-Za-z_][A-Za-z0-9_.]*\z/)
+      # Excel reads names such as Q1 or R2C as cells unless they are quoted.
+      return sheet if sheet.match?(/\A(?!(?:[A-Z]{1,3}\d+|R?\d*C?\d*)\z)[A-Z_][A-Z0-9_.]*\z/i)
 
       "'#{sheet.gsub("'", "''")}'"
     end
